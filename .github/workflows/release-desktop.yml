@@ -47,12 +47,12 @@ jobs:
             preflight_target: windows
             tauri_args: "--features tauri-shell --bundles nsis,msi"
           - platform: darwin-aarch64
-            runner: macos-14
+            runner: macos-15
             rust_target: aarch64-apple-darwin
             preflight_target: macos
             tauri_args: "--features tauri-shell --target aarch64-apple-darwin --bundles app,dmg"
           - platform: darwin-x86_64
-            runner: macos-14
+            runner: macos-15
             rust_target: x86_64-apple-darwin
             preflight_target: macos
             tauri_args: "--features tauri-shell --target x86_64-apple-darwin --bundles app,dmg"
@@ -216,7 +216,7 @@ jobs:
             local matches=()
             while IFS= read -r -d '' file; do
               matches+=("$file")
-            done < <(find "${BUNDLE_ROOT}" -type f "$@" -print0)
+            done < <(find "${BUNDLE_ROOT}" -maxdepth 2 -type f ! -path "*/tools/*" "$@" -print0)
             if [ "${#matches[@]}" -ne 1 ]; then
               echo "ERROR: expected exactly 1 artifact for '${dest_name}', found ${#matches[@]} under ${BUNDLE_ROOT}" >&2
               if [ "${#matches[@]}" -gt 0 ]; then
