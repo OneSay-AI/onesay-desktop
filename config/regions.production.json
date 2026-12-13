@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "default_region": "primary",
+  "allowed_domain_suffixes": [
+    "onesay.com"
+  ],
+  "additional_icp_domain_suffixes": [],
+  "regions": {
+    "primary": {
+      "region_id": "primary",
+      "display_name": "Global (Primary)",
+      "workspace_url": "https://agent.onesay.com",
+      "control_api_url": "https://api.onesay.com",
+      "slow_plane_url": "https://api.onesay.com",
+      "livekit_ws_url": "wss://rtc.onesay.com",
+      "updater_manifest_url": "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
+      "offline_pack_catalog_url": "https://www.onesay.com/downloads/offline-packs/catalog.json"
+    }
+  }
+}

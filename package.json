@@ -1,0 +1,17 @@
+{
+  "name": "onesay-desktop",
+  "version": "0.1.0-preview.1",
+  "private": true,
+  "type": "module",
+  "description": "OneSay Desktop lightweight Tauri v2 companion",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OneSay-AI/onesay-desktop.git"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "preflight": "node scripts/package-preflight.mjs",
+    "manifest": "node scripts/build-release-manifest.mjs"
+  }
+}

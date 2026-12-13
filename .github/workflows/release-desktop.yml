@@ -1,0 +1,374 @@
+# 4-OS OneSay Desktop Public Release Pipeline
+# Third-party Action pinning policy:
+# - GitHub official actions pinned to verified major releases (actions/checkout@v4,
+#   actions/setup-node@v4, actions/cache@v4, actions/upload-artifact@v4, actions/download-artifact@v4).
+# - Rust & Tauri actions pinned to official maintained release refs
+#   (dtolnay/rust-toolchain@stable, swatinem/rust-cache@v2, tauri-apps/tauri-action@v0)
+#   and Tauri v2 CLI installed explicitly via `cargo install tauri-cli --version "^2.5" --locked`.
+#   Repository administrators may tighten these refs to immutable commit SHAs per release policy.
+name: Release OneSay Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0-preview.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease (defaults to true for public preview)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            preflight_target: windows
+            tauri_args: "--features tauri-shell --bundles nsis,msi"
+          - platform: darwin-aarch64
+            runner: macos-14
+            rust_target: aarch64-apple-darwin
+            preflight_target: macos
+            tauri_args: "--features tauri-shell --target aarch64-apple-darwin --bundles app,dmg"
+          - platform: darwin-x86_64
+            runner: macos-14
+            rust_target: x86_64-apple-darwin
+            preflight_target: macos
+            tauri_args: "--features tauri-shell --target x86_64-apple-darwin --bundles app,dmg"
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            preflight_target: linux
+            tauri_args: "--features tauri-shell --bundles appimage,deb"
+
+    steps:
+      - name: Checkout exact release ref
+        uses: actions/checkout@v4 # pinned official v4 release
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4 # pinned official v4 release
+        with:
+          node-version: "22"
+
+      - name: Validate release tag, bundle version lock, and production regions config
+        id: release_meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG="${REF_NAME}"
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag '${RELEASE_TAG}' (expected vX.Y.Z or vX.Y.Z-preview.N)" >&2
+            exit 1
+          fi
+          DISPLAY_VERSION="${RELEASE_TAG#v}"
+          BUNDLE_VERSION="${DISPLAY_VERSION%%[-+]*}"
+
+          if [ ! -f config/regions.production.json ]; then
+            echo "ERROR: config/regions.production.json is required for public release builds (export with --regions-config)." >&2
+            exit 1
+          fi
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const expected = process.argv[1];
+            const tauriConf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            if (tauriConf.version !== expected) {
+              throw new Error(`tauri.conf.json version (${tauriConf.version}) != bundle version (${expected})`);
+            }
+            const cargoToml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const m = /^version\s*=\s*"([^"]*)"/mu.exec(cargoToml);
+            if (!m || m[1] !== expected) {
+              throw new Error(`Cargo.toml version (${m ? m[1] : "missing"}) != bundle version (${expected})`);
+            }
+          ' "${BUNDLE_VERSION}"
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "display_version=${DISPLAY_VERSION}"
+            echo "bundle_version=${BUNDLE_VERSION}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable # pinned stable channel
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Verify Cargo.lock parity when lockfile is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f src-tauri/Cargo.lock ]; then
+            cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 --locked >/dev/null
+          fi
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2 # pinned v2 release
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Cache locked cargo-tauri binary
+        uses: actions/cache@v4 # pinned official v4 release
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: cargo-tauri-v2.5-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install locked Tauri v2 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-tauri >/dev/null 2>&1; then
+            cargo install tauri-cli --version "^2.5" --locked
+          fi
+          cargo tauri --version
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.runner == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Build static desktop UI assets
+        shell: bash
+        run: node scripts/build-ui.mjs
+
+      - name: Run packaging preflight and emit relative Tauri overlay
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ONESAY_UPDATER_MINISIGN_PUBKEY: ${{ secrets.ONESAY_UPDATER_MINISIGN_PUBKEY }}
+        run: |
+          set -euo pipefail
+          node scripts/package-preflight.mjs \
+            --target "${{ matrix.preflight_target }}" \
+            --unsigned-preview \
+            --regions config/regions.production.json \
+            --require-dist \
+            --emit-overlay tauri-release.overlay.json
+
+      - name: Build Tauri bundles and updater signatures
+        uses: tauri-apps/tauri-action@v0 # pinned official v0 release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ONESAY_UPDATER_MINISIGN_PUBKEY: ${{ secrets.ONESAY_UPDATER_MINISIGN_PUBKEY }}
+          ONESAY_DESKTOP_EMBED_REGIONS_PATH: config/regions.production.json
+        with:
+          projectPath: .
+          tauriScript: cargo tauri
+          includeUpdaterJson: false
+          args: ${{ matrix.tauri_args }} --config tauri-release.overlay.json
+
+      - name: Collect and strictly normalize canonical platform release artifacts
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BUNDLE_VERSION: ${{ steps.release_meta.outputs.bundle_version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="dist-artifacts/${PLATFORM}"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          if [ -d "src-tauri/target/${RUST_TARGET}/release/bundle" ]; then
+            BUNDLE_ROOT="src-tauri/target/${RUST_TARGET}/release/bundle"
+          else
+            BUNDLE_ROOT="src-tauri/target/release/bundle"
+          fi
+
+          copy_exact_one() {
+            local dest_name="$1"
+            shift
+            local matches=()
+            while IFS= read -r -d '' file; do
+              matches+=("$file")
+            done < <(find "${BUNDLE_ROOT}" -type f "$@" -print0)
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "ERROR: expected exactly 1 artifact for '${dest_name}', found ${#matches[@]} under ${BUNDLE_ROOT}" >&2
+              if [ "${#matches[@]}" -gt 0 ]; then
+                printf '  match: %s\n' ${matches[@]+"${matches[@]}"} >&2
+              fi
+              exit 1
+            fi
+            cp "${matches[0]}" "${OUT_DIR}/${dest_name}"
+          }
+
+          V="${BUNDLE_VERSION}"
+          case "${PLATFORM}" in
+            windows-x86_64)
+              copy_exact_one "OneSay.Desktop_${V}_x64-setup.exe" -name "*-setup.exe"
+              copy_exact_one "OneSay.Desktop_${V}_x64-setup.exe.sig" -name "*-setup.exe.sig"
+              copy_exact_one "OneSay.Desktop_${V}_x64_en-US.msi" -name "*.msi"
+              ;;
+            darwin-aarch64)
+              copy_exact_one "OneSay.Desktop_${V}_aarch64.dmg" -name "*.dmg"
+              copy_exact_one "OneSay.Desktop_${V}_darwin-aarch64.app.tar.gz" -name "*.app.tar.gz"
+              copy_exact_one "OneSay.Desktop_${V}_darwin-aarch64.app.tar.gz.sig" -name "*.app.tar.gz.sig"
+              ;;
+            darwin-x86_64)
+              copy_exact_one "OneSay.Desktop_${V}_x64.dmg" -name "*.dmg"
+              copy_exact_one "OneSay.Desktop_${V}_darwin-x64.app.tar.gz" -name "*.app.tar.gz"
+              copy_exact_one "OneSay.Desktop_${V}_darwin-x64.app.tar.gz.sig" -name "*.app.tar.gz.sig"
+              ;;
+            linux-x86_64)
+              copy_exact_one "OneSay.Desktop_${V}_amd64.AppImage" -name "*.AppImage"
+              copy_exact_one "OneSay.Desktop_${V}_amd64.AppImage.sig" -name "*.AppImage.sig"
+              copy_exact_one "OneSay.Desktop_${V}_amd64.deb" -name "*.deb"
+              ;;
+            *)
+              echo "ERROR: unsupported platform '${PLATFORM}'" >&2
+              exit 1
+              ;;
+          esac
+
+          ls -la "${OUT_DIR}"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4 # pinned official v4 release
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: dist-artifacts/${{ matrix.platform }}/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout exact release ref
+        uses: actions/checkout@v4 # pinned official v4 release
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4 # pinned official v4 release
+        with:
+          node-version: "22"
+
+      - name: Download all 4-OS build artifacts
+        uses: actions/download-artifact@v4 # pinned official v4 release
+        with:
+          pattern: desktop-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify release tag alignment and generate SHA256SUMS.txt, latest.json, and release-assets.json
+        id: manifest
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG="${REF_NAME}"
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: invalid release tag '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
+          DISPLAY_VERSION="${RELEASE_TAG#v}"
+          BUNDLE_VERSION="${DISPLAY_VERSION%%[-+]*}"
+
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const expected = process.argv[1];
+            const tauriConf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            if (tauriConf.version !== expected) {
+              throw new Error(`tauri.conf.json version (${tauriConf.version}) != bundle version (${expected})`);
+            }
+            const cargoToml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            const m = /^version\s*=\s*"([^"]*)"/mu.exec(cargoToml);
+            if (!m || m[1] !== expected) {
+              throw new Error(`Cargo.toml version (${m ? m[1] : "missing"}) != bundle version (${expected})`);
+            }
+          ' "${BUNDLE_VERSION}"
+
+          IS_PRERELEASE="false"
+          if echo "${RELEASE_TAG}" | grep -Eiq -- '-(preview|beta|alpha|rc)'; then
+            IS_PRERELEASE="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PRERELEASE}" = "true" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          node scripts/build-release-manifest.mjs \
+            --artifacts-dir release-artifacts \
+            --stage-dir release-bundle \
+            --out-dir release-bundle \
+            --version "${DISPLAY_VERSION}" \
+            --tag "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}"
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "display_version=${DISPLAY_VERSION}"
+            echo "bundle_version=${BUNDLE_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Publish atomic GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.manifest.outputs.release_tag }}
+          IS_PRERELEASE: ${{ steps.manifest.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          FLAGS=(
+            --title "OneSay Desktop ${RELEASE_TAG}"
+            --notes "OneSay Desktop ${RELEASE_TAG} — verify downloads with SHA256SUMS.txt."
+          )
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-bundle/* --clobber
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              gh release edit "${RELEASE_TAG}" --prerelease
+            fi
+          else
+            gh release create "${RELEASE_TAG}" release-bundle/* --target "$(git rev-parse HEAD)" "${FLAGS[@]}"
+          fi

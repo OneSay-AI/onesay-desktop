@@ -1,0 +1,32 @@
+{
+  "$comment": "Multi-region endpoint catalog template for OneSay Desktop. Populate production regional profiles and allowed domain suffixes in config/regions.production.json (or via ONESAY_DESKTOP_REGIONS_CONFIG) before release packaging; RFC 2606 .invalid hosts are non-routable placeholders.",
+  "schema_version": 1,
+  "default_region": "auto",
+  "allowed_domain_suffixes": [
+    "primary.example.invalid",
+    "cell2.example.invalid"
+  ],
+  "additional_icp_domain_suffixes": [],
+  "regions": {
+    "primary": {
+      "region_id": "primary",
+      "display_name": "Primary Region (Template)",
+      "workspace_url": "https://agent.primary.example.invalid",
+      "control_api_url": "https://api.primary.example.invalid",
+      "slow_plane_url": "https://orchestrator.primary.example.invalid",
+      "livekit_ws_url": "wss://rtc.primary.example.invalid",
+      "updater_manifest_url": "https://releases.primary.example.invalid/desktop/{{target}}/{{arch}}/latest.json",
+      "offline_pack_catalog_url": "https://downloads.primary.example.invalid/desktop/offline-packs/catalog.json"
+    },
+    "cell2": {
+      "region_id": "cell2",
+      "display_name": "Cell 2 Region (Template)",
+      "workspace_url": "https://agent.cell2.example.invalid",
+      "control_api_url": "https://api.cell2.example.invalid",
+      "slow_plane_url": "https://orchestrator.cell2.example.invalid",
+      "livekit_ws_url": "wss://rtc.cell2.example.invalid",
+      "updater_manifest_url": "https://releases.cell2.example.invalid/desktop/{{target}}/{{arch}}/latest.json",
+      "offline_pack_catalog_url": "https://downloads.cell2.example.invalid/desktop/offline-packs/catalog.json"
+    }
+  }
+}

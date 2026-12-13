@@ -1,0 +1,47 @@
+[package]
+name = "onesay-agent-desktop"
+version = "0.1.0"
+description = "Lightweight (<25 MB) OneSay Desktop Tauri v2 companion with compliant Rust security gates"
+authors = ["OneSay"]
+license = "Apache-2.0"
+edition = "2021"
+rust-version = "1.90"
+
+[lib]
+name = "onesay_agent_desktop"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[[bin]]
+name = "onesay-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enable full Tauri v2 desktop shell bindings and minisign updater plugin when building
+# the installable Windows/macOS/Linux bundle. Keeping the security core testable without
+# GUI system libraries allows headless CI verification of all Rust guards.
+tauri-shell = ["dep:tauri", "dep:tauri-plugin-updater"]
+
+[dependencies]
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+url = "2.5"
+
+tauri = { version = "2.5", optional = true, features = [] }
+tauri-plugin-updater = { version = "2.7", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2.2", features = [] }
+
+[profile.release]
+# Size-oriented release profile supporting the <25 MB installer target.
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

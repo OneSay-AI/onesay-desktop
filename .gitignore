@@ -1,0 +1,10 @@
+node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/
+dist-artifacts/
+release-artifacts/
+release-bundle/
+*.overlay.json
+.DS_Store
+Thumbs.db
