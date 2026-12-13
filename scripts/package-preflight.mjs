@@ -626,6 +626,121 @@ function validateRegionsCatalog(catalog, { unsignedDev, errors }) {
   return { updaterEndpoints, regionIds };
 }
 
+const ALLOWED_BASE_CSP_DIRECTIVES = Object.freeze({
+  "default-src": Object.freeze({ required: ["'none'"], allowed: ["'none'"] }),
+  "script-src": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+  "style-src": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+  "img-src": Object.freeze({ required: ["'self'"], allowed: ["'self'", "data:"] }),
+  "font-src": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+  "connect-src": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+  "media-src": Object.freeze({ required: ["'self'"], allowed: ["'self'", "blob:"] }),
+  "frame-src": Object.freeze({ required: ["'none'"], allowed: ["'none'"] }),
+  "frame-ancestors": Object.freeze({ required: ["'none'"], allowed: ["'none'"] }),
+  "object-src": Object.freeze({ required: ["'none'"], allowed: ["'none'"] }),
+  "base-uri": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+  "form-action": Object.freeze({ required: ["'self'"], allowed: ["'self'"] }),
+});
+
+/**
+ * Strictly validates base `tauri.conf.json` CSP directive-by-directive and source-by-source.
+ * Rejects any external scheme/host, wildcard `*`, `'unsafe-inline'`, `'unsafe-eval'`,
+ * duplicate/unknown directives, or missing mandatory least-privilege directives.
+ */
+export function validateBaseDesktopCsp(baseCsp) {
+  const errors = [];
+  const raw = String(baseCsp ?? "").trim();
+  if (!raw) {
+    return {
+      ok: false,
+      errors: ["tauri.conf.json app.security.csp must declare a strict least-privilege policy"],
+    };
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/u.test(raw)) {
+    return {
+      ok: false,
+      errors: ["tauri.conf.json app.security.csp must not contain control characters"],
+    };
+  }
+
+  const seen = new Map();
+  for (const rawPart of raw.split(";")) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/u).filter(Boolean);
+    const name = tokens[0].toLowerCase();
+    const sources = tokens.slice(1);
+    if (seen.has(name)) {
+      errors.push(`tauri.conf.json base CSP contains duplicate directive '${name}'`);
+      continue;
+    }
+    seen.set(name, sources);
+
+    const spec = ALLOWED_BASE_CSP_DIRECTIVES[name];
+    if (!spec) {
+      errors.push(`tauri.conf.json base CSP contains unexpected directive '${name}'`);
+      continue;
+    }
+    if (sources.length === 0) {
+      errors.push(`tauri.conf.json base CSP directive '${name}' must declare explicit sources`);
+      continue;
+    }
+    for (const src of sources) {
+      if (!spec.allowed.includes(src)) {
+        errors.push(
+          `tauri.conf.json base CSP directive '${name}' forbids source '${src}' (only ${spec.allowed.join(" ")} permitted in base config; inject regional origins via overlay)`,
+        );
+      }
+    }
+    for (const req of spec.required) {
+      if (!sources.includes(req)) {
+        errors.push(`tauri.conf.json base CSP directive '${name}' missing required token ${req}`);
+      }
+    }
+  }
+
+  for (const requiredName of Object.keys(ALLOWED_BASE_CSP_DIRECTIVES)) {
+    if (!seen.has(requiredName)) {
+      errors.push(`tauri.conf.json base CSP missing required least-privilege directive '${requiredName}'`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+function mergeDirectiveOrigins(baseCsp, originsByDirective) {
+  const directives = baseCsp
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const tokens = part.split(/\s+/u).filter(Boolean);
+      return { name: tokens[0].toLowerCase(), tokens: tokens.slice(1) };
+    });
+
+  for (const [directiveName, additions] of Object.entries(originsByDirective)) {
+    if (!Array.isArray(additions) || additions.length === 0) continue;
+    const entry = directives.find((d) => d.name === directiveName);
+    if (!entry) continue;
+    let nextTokens = [...entry.tokens];
+    if (nextTokens.length === 1 && nextTokens[0] === "'none'") {
+      nextTokens = [];
+    }
+    for (const origin of additions) {
+      // eslint-disable-next-line no-control-regex
+      if (typeof origin !== "string" || !origin || /[;\s\x00-\x1f\x7f]/u.test(origin)) {
+        throw new Error(`invalid CSP origin token rejected by mergeDirectiveOrigins: ${JSON.stringify(origin)}`);
+      }
+      if (!nextTokens.includes(origin)) {
+        nextTokens.push(origin);
+      }
+    }
+    entry.tokens = nextTokens;
+  }
+
+  return directives.map((d) => `${d.name} ${d.tokens.join(" ")}`).join("; ");
+}
+
 /**
  * Generates a Tauri v2 overlay JSON object for unsigned local/CI dev packaging, explicit
  * public preview packaging (`--unsigned-preview`: minisign updater enforced, commercial OS
@@ -659,14 +774,26 @@ export function buildTauriOverlayConfig({
     };
   }
 
-  const uniqueOrigins = [...new Set(extraCspOrigins)];
-  if (uniqueOrigins.length > 0 && baseCsp) {
-    const connectOrigins = uniqueOrigins;
-    const frameOrigins = uniqueOrigins.filter((origin) => origin.startsWith("https://"));
-    let csp = baseCsp.replace("connect-src 'self'", `connect-src 'self' ${connectOrigins.join(" ")}`);
-    if (frameOrigins.length > 0) {
-      csp = csp.replace("frame-src ", `frame-src ${frameOrigins.join(" ")} `);
+  const validatedOrigins = [];
+  for (const rawOrigin of extraCspOrigins) {
+    const verdict = validateExtraCspOrigin(rawOrigin, { unsignedDev });
+    if (!verdict.ok) {
+      throw new Error(`buildTauriOverlayConfig rejected invalid extraCspOrigin (${verdict.code}): ${verdict.reason}`);
     }
+    if (!validatedOrigins.includes(verdict.origin)) {
+      validatedOrigins.push(verdict.origin);
+    }
+  }
+
+  if (validatedOrigins.length > 0 && baseCsp) {
+    const httpsOrigins = validatedOrigins.filter((origin) => origin.startsWith("https://"));
+    const csp = mergeDirectiveOrigins(baseCsp, {
+      "connect-src": validatedOrigins,
+      "frame-src": httpsOrigins,
+      "img-src": httpsOrigins,
+      "media-src": httpsOrigins,
+      "form-action": httpsOrigins,
+    });
     overlay.app = {
       security: { csp },
     };
@@ -777,8 +904,9 @@ export function evaluatePackagingPreflight({
     errors.push("base tauri.conf.json must not hardcode updater pubkey or regional endpoints (inject via overlay)");
   }
   const baseCsp = String(tauriConf.app?.security?.csp ?? "");
-  if (/\bhttp:\/\/|\bws:\/\//iu.test(baseCsp)) {
-    errors.push("tauri.conf.json CSP must not permit plain http:// or ws:// origins");
+  const cspVerdict = validateBaseDesktopCsp(baseCsp);
+  if (!cspVerdict.ok) {
+    errors.push(...cspVerdict.errors);
   }
   validateDesktopIcons(desktopRoot, tauriConf, errors);
 

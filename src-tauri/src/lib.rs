@@ -1,9 +1,12 @@
 pub mod approval_gate;
 pub mod commands;
 pub mod computer_use_helper;
+pub mod diagnostics;
 pub mod endpoint_guard;
 pub mod local_channel_bridge;
 pub mod offline_engine;
+pub mod tray;
+pub mod updater_manifest;
 
 use crate::commands::{DesktopCommandError, DesktopRuntimeState};
 use crate::endpoint_guard::{
@@ -133,10 +136,11 @@ fn default_workspace_roots() -> Vec<String> {
 
 fn bootstrap_runtime_state() -> DesktopRuntimeState {
     let regions_json = load_regions_config_json();
-    DesktopRuntimeState::from_regions_config_json(
+    DesktopRuntimeState::from_regions_config_json_with_env(
         &regions_json,
         default_workspace_roots(),
         HostPlatform::current(),
+        |key| std::env::var(key).ok(),
     )
     .expect("startup endpoint guard, OS RNG, and multi-region profile validation must pass")
 }
@@ -177,13 +181,78 @@ pub fn resolve_workspace_window_target(
     })
 }
 
+/// Opens (or focuses, navigating when `force_navigate` or origin changed) the native top-level
+/// Agent Workspace Webview window via `tauri::WebviewUrl::External(url)` with an active
+/// `.on_navigation` guard. Must run off the Win32 main UI / WebView2 STA thread (via
+/// `tauri::async_runtime::spawn_blocking`) so Windows WebView2 `CreateCoreWebView2Controller` +
+/// `wait_with_pump` never deadlocks (`wry#583`). Falls back to focusing the existing window on
+/// concurrent double-click creation races.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn open_or_focus_workspace_window_blocking(
+    app: tauri::AppHandle,
+    window_label: String,
+    window_title: String,
+    parsed_url: url::Url,
+    force_navigate: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+    if !is_allowed_workspace_navigation_url(parsed_url.as_str()) {
+        return Err("workspace URL rejected by top-level navigation guard".to_string());
+    }
+
+    let focus_existing = |existing: tauri::WebviewWindow, parsed_url: url::Url| -> Result<(), String> {
+        let _ = existing.set_title(&window_title);
+        let should_navigate = force_navigate
+            || match existing.url() {
+                Ok(current) => current.origin() != parsed_url.origin(),
+                Err(_) => true,
+            };
+        if should_navigate {
+            existing
+                .navigate(parsed_url)
+                .map_err(|err| format!("failed to navigate workspace window: {err}"))?;
+        }
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        Ok(())
+    };
+
+    if let Some(existing) = app.get_webview_window(&window_label) {
+        return focus_existing(existing, parsed_url);
+    }
+
+    match tauri::WebviewWindowBuilder::new(
+        &app,
+        &window_label,
+        tauri::WebviewUrl::External(parsed_url.clone()),
+    )
+    .title(&window_title)
+    .inner_size(1360.0, 860.0)
+    .min_inner_size(960.0, 640.0)
+    .resizable(true)
+    .center()
+    .on_navigation(|url| is_allowed_workspace_navigation_url(url.as_str()))
+    .build()
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if let Some(existing) = app.get_webview_window(&window_label) {
+                return focus_existing(existing, parsed_url);
+            }
+            Err(format!("failed to open workspace window: {err}"))
+        }
+    }
+}
+
 /// Tauri v2 shell commands placed in a submodule (avoiding crate-root `#[macro_export]`
 /// collisions in `tauri::generate_handler!`).
 #[cfg(feature = "tauri-shell")]
 pub mod shell_commands {
     use super::{
-        is_allowed_workspace_navigation_url, list_validated_regions, resolve_workspace_window_target,
-        RegionSummary, WorkspaceWindowTarget, PRODUCT_NAME,
+        is_allowed_workspace_navigation_url, list_validated_regions,
+        open_or_focus_workspace_window_blocking, resolve_workspace_window_target, RegionSummary,
+        WorkspaceWindowTarget, PRODUCT_NAME,
     };
     use crate::commands::{DesktopCommandError, DesktopStateHandle};
     use tauri::Manager;
@@ -203,10 +272,10 @@ pub mod shell_commands {
     /// Opens (or focuses, navigating only when switching regional origins) the native top-level
     /// Agent Workspace Webview window using `tauri::WebviewUrl::External(url)` after strict
     /// `EndpointGuard` HTTPS + allowlist verification and with an active `.on_navigation` guard.
-    /// Because the workspace opens as a top-level native Webview rather than an `<iframe>`, strict
-    /// `frame-ancestors 'none'` CSP headers on the hosted workspace are respected without weakening CSP.
+    /// Async command dispatching window creation on `tauri::async_runtime::spawn_blocking` so
+    /// Windows WebView2 never deadlocks the Win32 main UI STA thread (`wry#583`).
     #[tauri::command]
-    pub fn open_workspace_window(
+    pub async fn open_workspace_window(
         app: tauri::AppHandle,
         state: tauri::State<'_, DesktopStateHandle>,
         region_id: Option<String>,
@@ -226,38 +295,45 @@ pub mod shell_commands {
             return Err("workspace URL rejected by top-level navigation guard".to_string());
         }
         let window_title = format!("{PRODUCT_NAME} - {}", target.display_name);
+        let window_label = target.window_label.clone();
 
-        if let Some(existing) = app.get_webview_window(&target.window_label) {
-            let _ = existing.set_title(&window_title);
-            let should_navigate = match existing.url() {
-                Ok(current) => current.origin() != parsed_url.origin(),
-                Err(_) => true,
-            };
-            if should_navigate {
-                existing
-                    .navigate(parsed_url)
-                    .map_err(|err| format!("failed to navigate workspace window: {err}"))?;
-            }
-            let _ = existing.unminimize();
-            let _ = existing.show();
-            let _ = existing.set_focus();
-        } else {
-            tauri::WebviewWindowBuilder::new(
-                &app,
-                &target.window_label,
-                tauri::WebviewUrl::External(parsed_url),
+        tauri::async_runtime::spawn_blocking(move || {
+            open_or_focus_workspace_window_blocking(
+                app,
+                window_label,
+                window_title,
+                parsed_url,
+                false,
             )
-            .title(&window_title)
-            .inner_size(1360.0, 860.0)
-            .min_inner_size(960.0, 640.0)
-            .resizable(true)
-            .center()
-            .on_navigation(|url| is_allowed_workspace_navigation_url(url.as_str()))
-            .build()
-            .map_err(|err| format!("failed to open workspace window: {err}"))?;
-        }
+        })
+        .await
+        .map_err(|err| format!("workspace window task join error: {err}"))??;
 
         Ok(target)
+    }
+
+    /// Updates the active desktop locale (`en` / `zh-CN` / `ja`) and synchronizes the native
+    /// system tray menu labels immediately.
+    #[tauri::command]
+    pub fn set_desktop_locale(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, DesktopStateHandle>,
+        locale: String,
+    ) -> Result<crate::tray::TrayMenuModel, String> {
+        let parsed = crate::tray::DesktopLocale::from_tag(&locale);
+        {
+            let mut guard = state
+                .inner
+                .lock()
+                .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
+            guard.set_locale(parsed);
+        }
+        let main_visible = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(true);
+        let _ = crate::tray::refresh_system_tray_menu(&app, parsed, main_visible);
+        Ok(crate::tray::build_tray_menu_model(parsed, main_visible))
     }
 }
 
@@ -265,9 +341,14 @@ pub mod shell_commands {
 #[cfg(feature = "tauri-shell")]
 pub fn run() {
     let state = bootstrap_runtime_state();
+    let initial_locale = state.locale;
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::commands::DesktopStateHandle::new(state))
+        .setup(move |app| {
+            crate::tray::setup_system_tray(app, initial_locale)?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             crate::commands::get_desktop_status,
             crate::commands::select_desktop_region,
@@ -275,8 +356,12 @@ pub fn run() {
             crate::commands::submit_approval_decision,
             crate::commands::set_offline_engine_enabled,
             crate::commands::toggle_local_bridge,
+            crate::commands::get_local_diagnostics,
+            crate::commands::get_tray_menu_model,
+            crate::commands::validate_updater_manifest,
             crate::shell_commands::list_desktop_regions,
-            crate::shell_commands::open_workspace_window
+            crate::shell_commands::open_workspace_window,
+            crate::shell_commands::set_desktop_locale
         ])
         .run(tauri::generate_context!())
         .expect("error while running OneSay Desktop");

@@ -6,8 +6,10 @@ use crate::computer_use_helper::{
     ComputerUseHelper, HelperError, NativePlatformAdapter, OsSandboxProfile, PlatformBackendKind,
     WorkspaceSandbox,
 };
+use crate::diagnostics::{collect_local_diagnostics, LocalDiagnosticsReport};
 use crate::endpoint_guard::{
-    EndpointGuardError, EndpointGuardPolicy, RegionEndpointProfile, ValidatedRegionProfile,
+    parse_suffix_list, EndpointGuardError, EndpointGuardPolicy, RegionEndpointProfile,
+    ValidatedRegionProfile, ALLOWED_DOMAIN_SUFFIXES_ENV, ALLOW_DEV_LOOPBACK_ENV,
 };
 use crate::local_channel_bridge::{
     BridgeChannelRecord, BridgeError, BridgeTransportMode, HostPlatform, LocalBridgeChannel,
@@ -15,6 +17,12 @@ use crate::local_channel_bridge::{
 };
 use crate::offline_engine::{
     OfflineEngineError, OfflineEngineManager, OfflineEngineState, OfflinePackManifest,
+};
+use crate::tray::DesktopLocale;
+#[cfg(feature = "tauri-shell")]
+use crate::tray::{build_tray_menu_model, TrayMenuModel};
+use crate::updater_manifest::{
+    validate_latest_manifest_json, UpdaterManifestError, ValidatedUpdaterManifest,
 };
 use crate::{APP_BUNDLE_ID, PRODUCT_NAME};
 use serde::{Deserialize, Serialize};
@@ -86,6 +94,8 @@ pub enum DesktopCommandError {
     OfflineEngine(#[from] OfflineEngineError),
     #[error("local channel bridge error: {0}")]
     Bridge(#[from] BridgeError),
+    #[error("updater manifest error: {0}")]
+    UpdaterManifest(#[from] UpdaterManifestError),
     #[error("runtime state lock poisoned")]
     StateLockPoisoned,
 }
@@ -94,6 +104,7 @@ pub struct DesktopRuntimeState {
     pub endpoint_guard: EndpointGuardPolicy,
     pub validated_regions: BTreeMap<String, ValidatedRegionProfile>,
     pub active_region_id: String,
+    pub locale: DesktopLocale,
     pub approval_gate: ApprovalGate,
     pub computer_use_helper: ComputerUseHelper<NativePlatformAdapter>,
     pub offline_engine: OfflineEngineManager,
@@ -108,18 +119,54 @@ impl DesktopRuntimeState {
         workspace_roots: Vec<String>,
         host_platform: HostPlatform,
     ) -> Result<Self, DesktopCommandError> {
+        Self::from_regions_config_json_with_env(raw_json, workspace_roots, host_platform, |_| None)
+    }
+
+    /// Initializes desktop runtime state from the multi-region JSON catalog plus optional
+    /// environment suffix / dev-loopback overrides. Fails closed when zero suffixes are configured.
+    pub fn from_regions_config_json_with_env<F>(
+        raw_json: &str,
+        workspace_roots: Vec<String>,
+        host_platform: HostPlatform,
+        get_env: F,
+    ) -> Result<Self, DesktopCommandError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let catalog: RegionsCatalogFile = serde_json::from_str(raw_json)
             .map_err(|err| DesktopCommandError::InvalidConfigJson(err.to_string()))?;
 
-        let mut extra_suffixes = Vec::new();
+        let mut configured_suffixes = Vec::new();
         for suffix in catalog
             .allowed_domain_suffixes
             .iter()
             .chain(catalog.additional_icp_domain_suffixes.iter())
         {
-            extra_suffixes.push(suffix.clone());
+            configured_suffixes.push(suffix.clone());
         }
-        let endpoint_guard = EndpointGuardPolicy::with_additional_suffixes(extra_suffixes)?;
+        if let Some(env_suffixes) = get_env(ALLOWED_DOMAIN_SUFFIXES_ENV) {
+            configured_suffixes.extend(parse_suffix_list(&env_suffixes));
+        }
+        let mut endpoint_guard = EndpointGuardPolicy::from_allowed_suffixes(configured_suffixes)?;
+        if let Some(raw_dev) = get_env(ALLOW_DEV_LOOPBACK_ENV) {
+            let trimmed = raw_dev.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "" | "0" | "false" => {}
+                "1" | "true" => {
+                    endpoint_guard = endpoint_guard.with_dev_loopback(true);
+                }
+                other => {
+                    return Err(DesktopCommandError::EndpointGuard(
+                        EndpointGuardError::InvalidEnvConfig {
+                            var: ALLOW_DEV_LOOPBACK_ENV,
+                            reason: format!(
+                                "expected 'true', 'false', '1', or '0', got '{other}'"
+                            ),
+                        },
+                    ));
+                }
+            }
+        }
 
         let mut validated_regions = BTreeMap::new();
         for (key, profile) in &catalog.regions {
@@ -153,11 +200,31 @@ impl DesktopRuntimeState {
             endpoint_guard,
             validated_regions,
             active_region_id,
+            locale: DesktopLocale::default(),
             approval_gate,
             computer_use_helper,
             offline_engine: OfflineEngineManager::new(),
             local_bridge: LocalChannelBridgeManager::new(host_platform),
         })
+    }
+
+    pub fn set_locale(&mut self, locale: DesktopLocale) -> DesktopLocale {
+        self.locale = locale;
+        self.locale
+    }
+
+    pub fn diagnostics_snapshot_at(&self, host_now_ms: u64) -> LocalDiagnosticsReport {
+        collect_local_diagnostics(self, self.locale, host_now_ms)
+    }
+
+    pub fn validate_updater_manifest_json(
+        &self,
+        raw_json: &str,
+    ) -> Result<ValidatedUpdaterManifest, DesktopCommandError> {
+        Ok(validate_latest_manifest_json(
+            raw_json,
+            &self.endpoint_guard,
+        )?)
     }
 
     pub fn active_region(&self) -> &ValidatedRegionProfile {
@@ -361,6 +428,60 @@ pub fn toggle_local_bridge(
         .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
     guard
         .toggle_local_bridge_at(request, host_now_ms)
+        .map_err(|err| err.to_string())
+}
+
+/// Strictly read-only local connection, sandbox, and bridge health diagnostics using the
+/// authoritative Rust host clock. Never exposes plaintext credentials, tokens, or principal IDs.
+#[cfg(feature = "tauri-shell")]
+#[tauri::command]
+pub fn get_local_diagnostics(
+    state: tauri::State<'_, DesktopStateHandle>,
+) -> Result<LocalDiagnosticsReport, String> {
+    let host_now_ms = current_epoch_ms().map_err(|err| err.to_string())?;
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
+    Ok(guard.diagnostics_snapshot_at(host_now_ms))
+}
+
+/// Returns the trilingual system tray menu model for the active (or requested) locale.
+#[cfg(feature = "tauri-shell")]
+#[tauri::command]
+pub fn get_tray_menu_model(
+    state: tauri::State<'_, DesktopStateHandle>,
+    locale: Option<String>,
+    main_window_visible: Option<bool>,
+) -> Result<TrayMenuModel, String> {
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
+    let resolved_locale = locale
+        .as_deref()
+        .map(DesktopLocale::from_tag)
+        .unwrap_or(guard.locale);
+    Ok(build_tray_menu_model(
+        resolved_locale,
+        main_window_visible.unwrap_or(true),
+    ))
+}
+
+/// Validates a 4-platform Tauri v2 `latest.json` updater manifest against SemVer 2.0, HTTPS
+/// allowlist rules, and minisign signature structure.
+#[cfg(feature = "tauri-shell")]
+#[tauri::command]
+pub fn validate_updater_manifest(
+    state: tauri::State<'_, DesktopStateHandle>,
+    raw_json: String,
+) -> Result<ValidatedUpdaterManifest, String> {
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
+    guard
+        .validate_updater_manifest_json(&raw_json)
         .map_err(|err| err.to_string())
 }
 

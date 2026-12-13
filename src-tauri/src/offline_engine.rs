@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn resumable_download_and_real_byte_verification_succeeds() {
-        let guard = EndpointGuardPolicy::default();
+        let guard = EndpointGuardPolicy::from_allowed_suffixes(["onesay.com"]).unwrap();
         let (manifest, archive_bytes, payloads) = sample_manifest_with_payloads();
         let mut manager = OfflineEngineManager::new();
         assert!(!manager.is_enabled());
@@ -764,7 +764,7 @@ mod tests {
 
     #[test]
     fn normalized_prohibited_markers_block_evasion_in_pack_url_and_component() {
-        let guard = EndpointGuardPolicy::default();
+        let guard = EndpointGuardPolicy::from_allowed_suffixes(["onesay.com"]).unwrap();
         let (manifest, _, _) = sample_manifest_with_payloads();
         let manager = OfflineEngineManager::new();
 
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn component_checksum_mismatch_or_missing_payload_fails_install() {
-        let guard = EndpointGuardPolicy::default();
+        let guard = EndpointGuardPolicy::from_allowed_suffixes(["onesay.com"]).unwrap();
         let (manifest, archive_bytes, mut payloads) = sample_manifest_with_payloads();
         let mut manager = OfflineEngineManager::new();
 

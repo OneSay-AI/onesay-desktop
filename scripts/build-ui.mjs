@@ -351,11 +351,16 @@ body {
 .kv-row {
   margin: 0;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--surface-subtle);
+}
+
+.kv-row .mono {
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
 .btn {
@@ -454,7 +459,13 @@ body {
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  line-height: 1.45;
   cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  margin: 3px 0 0;
+  flex-shrink: 0;
 }
 
 .banner {
@@ -594,6 +605,9 @@ export function compileDesktopUiAssets({ desktopRoot = DEFAULT_DESKTOP_ROOT } = 
       }
       if (/\son[a-z]+\s*=/iu.test(content)) {
         errors.push(`dist/${relPath} contains inline HTML event handler violating script-src 'self' CSP`);
+      }
+      if (/<style\b/iu.test(content) || /\sstyle\s*=/iu.test(content)) {
+        errors.push(`dist/${relPath} contains inline <style> or style= attribute violating style-src 'self' CSP`);
       }
     }
   }

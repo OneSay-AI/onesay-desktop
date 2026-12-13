@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.onesay.com; connect-src 'self' https://*.onesay.com wss://*.onesay.com; frame-src https://*.onesay.com; media-src 'self' blob: https://*.onesay.com; object-src 'none'; base-uri 'self'; form-action 'self' https://*.onesay.com"
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {

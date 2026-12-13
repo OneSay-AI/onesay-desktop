@@ -2,7 +2,7 @@
 
 Lightweight (<25 MB) cross-platform Tauri v2 + Rust desktop companion for OneSay.
 
-Current release: `v0.1.0-preview.1` (bundle version `0.1.0`)
+Current release: `v0.1.0-preview.2` (bundle version `0.1.0`)
 
 ## Public Preview Downloads & SHA-256 Verification
 

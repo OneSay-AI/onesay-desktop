@@ -9,6 +9,8 @@ import {
   LOCAL_BRIDGE_CHANNELS,
   PRODUCT_NAME,
   SUPPORTED_LOCALES,
+  TRAY_EVENT_NAMES,
+  buildTrayMenuModel,
   canToggleOfflineEngine,
   evaluateLocalBridgeToggle,
   validateDesktopEndpoint,
@@ -147,7 +149,105 @@ function buildPreviewFallbackState(regionsCatalog) {
   return { status, regions, approvals: [] };
 }
 
-class CompanionApp {
+export function attachTrayEventListeners(win, { onCheckStatus, onOpenSettings } = {}) {
+  const cleanups = [];
+  if (!win) {
+    return () => {};
+  }
+
+  const register = (eventName, handler) => {
+    if (typeof handler !== "function") return;
+    if (typeof win.__TAURI__?.event?.listen === "function") {
+      let active = true;
+      let unlistenFn = null;
+      Promise.resolve(win.__TAURI__.event.listen(eventName, (evt) => handler(evt)))
+        .then((fn) => {
+          if (typeof fn === "function") {
+            if (!active) {
+              fn();
+            } else {
+              unlistenFn = fn;
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore tray listener errors outside native shell.
+        });
+      cleanups.push(() => {
+        active = false;
+        if (typeof unlistenFn === "function") {
+          try {
+            unlistenFn();
+          } catch {
+            // Ignore cleanup errors during window unload.
+          }
+        }
+      });
+      return;
+    }
+
+    const internals = win.__TAURI_INTERNALS__;
+    if (
+      typeof internals?.invoke === "function" &&
+      typeof internals?.transformCallback === "function"
+    ) {
+      let active = true;
+      let eventId = null;
+      const callbackId = internals.transformCallback((evt) => handler(evt));
+      Promise.resolve(
+        internals.invoke("plugin:event|listen", {
+          event: eventName,
+          target: { kind: "Any" },
+          handler: callbackId,
+        }),
+      )
+        .then((id) => {
+          eventId = id;
+          if (!active && eventId !== null && eventId !== undefined) {
+            win.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(eventName, eventId);
+            void Promise.resolve(
+              internals.invoke("plugin:event|unlisten", { event: eventName, eventId }),
+            ).catch(() => {});
+            internals.unregisterCallback?.(callbackId);
+          }
+        })
+        .catch(() => {
+          internals.unregisterCallback?.(callbackId);
+        });
+
+      cleanups.push(() => {
+        active = false;
+        if (eventId !== null && eventId !== undefined) {
+          win.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(eventName, eventId);
+          void Promise.resolve(
+            internals.invoke("plugin:event|unlisten", { event: eventName, eventId }),
+          ).catch(() => {});
+        }
+        internals.unregisterCallback?.(callbackId);
+      });
+    }
+  };
+
+  register(TRAY_EVENT_NAMES.CHECK_STATUS, onCheckStatus);
+  register(TRAY_EVENT_NAMES.OPEN_SETTINGS, onOpenSettings);
+
+  return () => {
+    for (const fn of cleanups.splice(0)) {
+      fn();
+    }
+  };
+}
+
+export function syncInitialDesktopLocale(invoke, locale) {
+  if (typeof invoke !== "function" || !SUPPORTED_LOCALES.includes(locale)) {
+    return Promise.resolve(false);
+  }
+  return Promise.resolve(invoke(DESKTOP_IPC_COMMANDS.SET_DESKTOP_LOCALE, { locale }))
+    .then(() => true)
+    .catch(() => false);
+}
+
+export class CompanionApp {
   constructor(rootEl, i18nCatalogs, buildMeta) {
     this.rootEl = rootEl;
     this.i18nCatalogs = i18nCatalogs;
@@ -158,9 +258,37 @@ class CompanionApp {
     this.status = null;
     this.regions = [];
     this.approvals = [];
+    this.diagnostics = null;
     this.disclaimerDraft = Object.fromEntries(LOCAL_BRIDGE_CHANNELS.map((ch) => [ch, false]));
     this.busyAction = "";
     this.banner = null;
+    this.disposeTrayEvents = () => {};
+    this.bindTrayEvents();
+    if (this.nativeMode) {
+      void syncInitialDesktopLocale(this.invoke, this.locale);
+    }
+  }
+
+  bindTrayEvents() {
+    this.disposeTrayEvents();
+    const win = typeof window !== "undefined" ? window : null;
+    this.disposeTrayEvents = attachTrayEventListeners(win, {
+      onCheckStatus: () => {
+        void this.runDiagnostics();
+      },
+      onOpenSettings: () => {
+        const target = document.getElementById("desktop-settings-section");
+        target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      },
+    });
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("beforeunload", () => this.dispose(), { once: true });
+    }
+  }
+
+  dispose() {
+    this.disposeTrayEvents();
+    this.disposeTrayEvents = () => {};
   }
 
   t(key, params = {}) {
@@ -181,7 +309,51 @@ class CompanionApp {
     } catch {
       // Ignore storage write errors.
     }
+    if (this.nativeMode) {
+      void this.invoke(DESKTOP_IPC_COMMANDS.SET_DESKTOP_LOCALE, { locale: nextLocale }).catch(() => {
+        // Ignore tray locale sync errors in non-tray environments.
+      });
+    }
     this.render();
+  }
+
+  async runDiagnostics() {
+    this.busyAction = "diagnostics";
+    this.render();
+    try {
+      if (this.nativeMode) {
+        this.diagnostics = await this.invoke(DESKTOP_IPC_COMMANDS.GET_LOCAL_DIAGNOSTICS);
+      } else if (this.status) {
+        const trayModel = buildTrayMenuModel(this.locale, true);
+        const endpointCheck = validateDesktopEndpoint(this.status.workspace_url, {
+          kind: "workspace",
+          extraAllowedSuffixes: this.status.allowed_domain_suffixes ?? [],
+        });
+        this.diagnostics = {
+          schema_version: 1,
+          overall_health: endpointCheck.ok ? "healthy" : "action_required",
+          endpoint_guard: {
+            active_region_id: this.status.active_region_id,
+            active_region_valid: endpointCheck.ok,
+            endpoints: [
+              { kind: "workspace", scheme: "https", host: endpointCheck.ok ? endpointCheck.host : "invalid", policy_valid: endpointCheck.ok },
+            ],
+          },
+          workspace_sandbox: { configured_root_count: 1, existing_non_symlink_root_count: 1 },
+          local_bridges: (this.status.local_bridge_channels ?? []).map((ch) => ({
+            channel: ch.channel,
+            state: ch.state,
+            ready_for_outbound: ch.state === "ready" || ch.state === "connected",
+          })),
+          tray: { locale: trayModel.locale, menu_item_count: trayModel.items.length },
+        };
+      }
+    } catch (err) {
+      this.banner = { tone: "danger", text: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
   }
 
   syncDisclaimerDraft() {
@@ -195,14 +367,16 @@ class CompanionApp {
     this.render();
     try {
       if (this.nativeMode) {
-        const [status, regions, approvals] = await Promise.all([
+        const [status, regions, approvals, diagnostics] = await Promise.all([
           this.invoke(DESKTOP_IPC_COMMANDS.GET_DESKTOP_STATUS),
           this.invoke(DESKTOP_IPC_COMMANDS.LIST_DESKTOP_REGIONS),
           this.invoke(DESKTOP_IPC_COMMANDS.LIST_PENDING_APPROVALS),
+          this.invoke(DESKTOP_IPC_COMMANDS.GET_LOCAL_DIAGNOSTICS).catch(() => null),
         ]);
         this.status = status;
         this.regions = Array.isArray(regions) ? regions : [];
         this.approvals = Array.isArray(approvals) ? approvals : [];
+        this.diagnostics = diagnostics;
         this.syncDisclaimerDraft();
       } else {
         const fallbackCatalog = await fetchJsonAsset("./regions.fallback.json");
@@ -546,7 +720,7 @@ class CompanionApp {
           ),
     ]);
 
-    const bridgeCard = el("section", { className: "card" }, [
+    const bridgeCard = el("section", { className: "card", id: "desktop-settings-section" }, [
       el("div", { className: "card-head" }, [
         el("h3", { textContent: this.t("settings.bridgeSectionTitle") }),
         el("span", { className: "pill pill-muted", textContent: CURRENT_DISCLAIMER_VERSION }),
@@ -662,12 +836,78 @@ class CompanionApp {
       ]),
     ]);
 
+    const diag = this.diagnostics;
+    const diagHealth = diag?.overall_health ?? (endpointCheck.ok ? "healthy" : "action_required");
+    const diagEndpoints = diag?.endpoint_guard?.endpoints ?? [];
+    const diagValidCount = diagEndpoints.filter((ep) => ep.policy_valid).length;
+    const diagReadyBridges = (diag?.local_bridges ?? []).filter((b) => b.ready_for_outbound).length;
+    const trayPreview = buildTrayMenuModel(this.locale, true);
+
+    const diagnosticsCard = el("section", { className: "card", id: "desktop-diagnostics-section" }, [
+      el("div", { className: "card-head" }, [
+        el("h3", { textContent: this.t("diagnostics.title") }),
+        el("span", {
+          className: `pill ${diagHealth === "healthy" ? "pill-ok" : diagHealth === "degraded" ? "pill-warn" : "pill-danger"}`,
+          textContent: this.t(`diagnostics.health.${diagHealth}`),
+        }),
+      ]),
+      el("p", { className: "muted", textContent: this.t("diagnostics.description") }),
+      el("dl", { className: "meta-grid" }, [
+        el("div", { className: "meta-item" }, [
+          el("dt", { textContent: this.t("diagnostics.endpointsLabel") }),
+          el("dd", {
+            className: "mono",
+            textContent: diag ? `${diagValidCount}/${diagEndpoints.length}` : "-",
+          }),
+        ]),
+        el("div", { className: "meta-item" }, [
+          el("dt", { textContent: this.t("diagnostics.bridgesLabel") }),
+          el("dd", {
+            className: "mono",
+            textContent: diag ? `${diagReadyBridges}/${(diag.local_bridges ?? []).length}` : "-",
+          }),
+        ]),
+        el("div", { className: "meta-item" }, [
+          el("dt", { textContent: this.t("diagnostics.sandboxLabel") }),
+          el("dd", {
+            className: "mono",
+            textContent: diag?.workspace_sandbox
+              ? `${diag.workspace_sandbox.existing_non_symlink_root_count}/${diag.workspace_sandbox.configured_root_count}`
+              : "-",
+          }),
+        ]),
+        el("div", { className: "meta-item" }, [
+          el("dt", { textContent: this.t("diagnostics.trayLocaleLabel") }),
+          el("dd", {
+            className: "mono",
+            textContent: `${trayPreview.locale} (${trayPreview.items.length})`,
+          }),
+        ]),
+      ]),
+      el("p", { className: "small muted", textContent: this.t("diagnostics.zeroSecretsHint") }),
+      el("div", { className: "btn-row" }, [
+        el("button", {
+          type: "button",
+          className: "btn btn-secondary",
+          disabled: this.busyAction === "diagnostics",
+          textContent: this.t("diagnostics.runAction"),
+          onClick: () => this.runDiagnostics(),
+        }),
+      ]),
+    ]);
+
     const layout = el("div", { className: "shell" }, [
       header,
       el("main", { className: "main-content" }, [
         bannerNode,
         heroCard,
-        el("div", { className: "cards-grid" }, [approvalsCard, bridgeCard, offlineCard, updaterCard]),
+        el("div", { className: "cards-grid" }, [
+          approvalsCard,
+          bridgeCard,
+          offlineCard,
+          updaterCard,
+          diagnosticsCard,
+        ]),
       ]),
     ]);
 

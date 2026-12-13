@@ -32,7 +32,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 url = "2.5"
 
-tauri = { version = "2.5", optional = true, features = [] }
+tauri = { version = "2.5", optional = true, features = ["tray-icon"] }
 tauri-plugin-updater = { version = "2.7", optional = true }
 
 [build-dependencies]

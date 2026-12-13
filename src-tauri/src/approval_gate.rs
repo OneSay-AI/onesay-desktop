@@ -374,6 +374,14 @@ impl ApprovalGate {
         pending
     }
 
+    /// Read-only count of currently active (non-expired) pending approvals at `now_ms`.
+    pub fn count_pending_readonly(&self, now_ms: u64) -> usize {
+        self.requests
+            .values()
+            .filter(|req| req.status == ApprovalStatus::Pending && now_ms <= req.expires_at_epoch_ms)
+            .count()
+    }
+
     pub fn get_request(&self, request_id: &str) -> Option<&ApprovalRequest> {
         self.requests.get(request_id)
     }
