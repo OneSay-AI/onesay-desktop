@@ -275,10 +275,16 @@ export class CompanionApp {
     this.disposeTrayEvents = attachTrayEventListeners(win, {
       onCheckStatus: () => {
         void this.runDiagnostics();
+        if (typeof document !== "undefined") {
+          const target = document.getElementById("desktop-diagnostics-section");
+          target?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       },
       onOpenSettings: () => {
-        const target = document.getElementById("desktop-settings-section");
-        target?.scrollIntoView({ behavior: "smooth", block: "start" });
+        if (typeof document !== "undefined") {
+          const target = document.getElementById("desktop-settings-section");
+          target?.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
       },
     });
     if (win && typeof win.addEventListener === "function") {
@@ -540,7 +546,7 @@ export class CompanionApp {
 
   render() {
     document.documentElement.lang = this.locale;
-    document.title = this.t("app.productName");
+    document.title = this.t("settings.title");
     this.rootEl.textContent = "";
 
     const status = this.status;
@@ -565,7 +571,7 @@ export class CompanionApp {
         }),
         el("div", { className: "brand-text" }, [
           el("div", { className: "brand-title-row" }, [
-            el("h1", { className: "brand-title", textContent: this.t("app.productName") }),
+            el("h1", { className: "brand-title", textContent: this.t("settings.title") }),
             el("span", { className: "pill pill-accent", textContent: `v${this.buildMeta.version}` }),
             el("span", {
               className: "pill pill-muted",

@@ -30,9 +30,53 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// multi-region discovery JSON file into `OUT_DIR/embedded_regions.json`.
 pub const EMBED_REGIONS_BUILD_ENV: &str = "ONESAY_DESKTOP_EMBED_REGIONS_PATH";
 
+/// Window label for the hidden-by-default local Desktop Settings window (the sole window
+/// holding least-privilege Tauri IPC capabilities in `capabilities/default.json`).
+pub const SETTINGS_WINDOW_LABEL: &str = "main";
+
 /// Window label for the native top-level OneSay Agent Workspace Webview opened via
 /// `tauri::WebviewUrl::External(url)` (bypassing `frame-ancestors 'none'` iframe restrictions).
 pub const WORKSPACE_WINDOW_LABEL: &str = "workspace";
+
+/// Action taken when a OneSay Desktop window receives a user close request (`CloseRequested`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    /// Exit the entire desktop application cleanly with zero hidden background windows left behind.
+    ExitApp,
+    /// Prevent window destruction and hide the Desktop Settings window so it can be reopened
+    /// from the system tray without terminating the active Agent Workspace session.
+    HideSettingsWindow,
+    /// Allow the closing window to close normally while another visible window remains open.
+    AllowClose,
+}
+
+/// Deterministic close policy for single-window workspace launch mode:
+/// - Closing `"workspace"` exits the app when `"main"` settings is hidden, or allows close when
+///   `"main"` settings is visible.
+/// - Closing `"main"` hides it while `"workspace"` exists, or exits the app if `"workspace"`
+///   does not exist.
+/// - Any other unknown window label is allowed to close normally.
+pub fn decide_window_close_action(
+    closing_label: &str,
+    workspace_exists: bool,
+    settings_visible: bool,
+) -> WindowCloseAction {
+    if closing_label == WORKSPACE_WINDOW_LABEL {
+        if settings_visible {
+            WindowCloseAction::AllowClose
+        } else {
+            WindowCloseAction::ExitApp
+        }
+    } else if closing_label == SETTINGS_WINDOW_LABEL {
+        if workspace_exists {
+            WindowCloseAction::HideSettingsWindow
+        } else {
+            WindowCloseAction::ExitApp
+        }
+    } else {
+        WindowCloseAction::AllowClose
+    }
+}
 
 const EMBEDDED_REGIONS_TEMPLATE: &str =
     include_str!(concat!(env!("OUT_DIR"), "/embedded_regions.json"));
@@ -181,6 +225,14 @@ pub fn resolve_workspace_window_target(
     })
 }
 
+/// Resolves and re-validates the startup Agent Workspace target for the active/default region
+/// through `EndpointGuardPolicy`.
+pub fn resolve_startup_workspace_target(
+    state: &mut DesktopRuntimeState,
+) -> Result<WorkspaceWindowTarget, DesktopCommandError> {
+    resolve_workspace_window_target(state, None)
+}
+
 /// Opens (or focuses, navigating when `force_navigate` or origin changed) the native top-level
 /// Agent Workspace Webview window via `tauri::WebviewUrl::External(url)` with an active
 /// `.on_navigation` guard. Must run off the Win32 main UI / WebView2 STA thread (via
@@ -232,6 +284,7 @@ pub(crate) fn open_or_focus_workspace_window_blocking(
     .min_inner_size(960.0, 640.0)
     .resizable(true)
     .center()
+    .background_color(tauri::window::Color(11, 16, 32, 255))
     .on_navigation(|url| is_allowed_workspace_navigation_url(url.as_str()))
     .build()
     {
@@ -245,6 +298,26 @@ pub(crate) fn open_or_focus_workspace_window_blocking(
     }
 }
 
+#[cfg(feature = "tauri-shell")]
+fn show_settings_window_fallback(
+    app: &tauri::AppHandle,
+    fallback_locale: crate::tray::DesktopLocale,
+) {
+    use tauri::Manager;
+    if let Some(settings_win) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        let _ = settings_win.unminimize();
+        let _ = settings_win.show();
+        let _ = settings_win.set_focus();
+    }
+    let locale = app
+        .state::<crate::commands::DesktopStateHandle>()
+        .inner
+        .lock()
+        .map(|guard| guard.locale)
+        .unwrap_or(fallback_locale);
+    let _ = crate::tray::refresh_system_tray_menu(app, locale, false);
+}
+
 /// Tauri v2 shell commands placed in a submodule (avoiding crate-root `#[macro_export]`
 /// collisions in `tauri::generate_handler!`).
 #[cfg(feature = "tauri-shell")]
@@ -252,7 +325,7 @@ pub mod shell_commands {
     use super::{
         is_allowed_workspace_navigation_url, list_validated_regions,
         open_or_focus_workspace_window_blocking, resolve_workspace_window_target, RegionSummary,
-        WorkspaceWindowTarget, PRODUCT_NAME,
+        WorkspaceWindowTarget, PRODUCT_NAME, WORKSPACE_WINDOW_LABEL,
     };
     use crate::commands::{DesktopCommandError, DesktopStateHandle};
     use tauri::Manager;
@@ -280,13 +353,14 @@ pub mod shell_commands {
         state: tauri::State<'_, DesktopStateHandle>,
         region_id: Option<String>,
     ) -> Result<WorkspaceWindowTarget, String> {
-        let target = {
+        let (target, locale) = {
             let mut guard = state
                 .inner
                 .lock()
                 .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
-            resolve_workspace_window_target(&mut guard, region_id.as_deref())
-                .map_err(|err| err.to_string())?
+            let target = resolve_workspace_window_target(&mut guard, region_id.as_deref())
+                .map_err(|err| err.to_string())?;
+            (target, guard.locale)
         };
 
         let parsed_url = url::Url::parse(&target.workspace_url)
@@ -296,10 +370,11 @@ pub mod shell_commands {
         }
         let window_title = format!("{PRODUCT_NAME} - {}", target.display_name);
         let window_label = target.window_label.clone();
+        let app_for_spawn = app.clone();
 
         tauri::async_runtime::spawn_blocking(move || {
             open_or_focus_workspace_window_blocking(
-                app,
+                app_for_spawn,
                 window_label,
                 window_title,
                 parsed_url,
@@ -309,11 +384,12 @@ pub mod shell_commands {
         .await
         .map_err(|err| format!("workspace window task join error: {err}"))??;
 
+        let _ = crate::tray::refresh_system_tray_menu(&app, locale, true);
         Ok(target)
     }
 
     /// Updates the active desktop locale (`en` / `zh-CN` / `ja`) and synchronizes the native
-    /// system tray menu labels immediately.
+    /// system tray menu labels immediately using the Agent Workspace window visibility.
     #[tauri::command]
     pub fn set_desktop_locale(
         app: tauri::AppHandle,
@@ -328,25 +404,117 @@ pub mod shell_commands {
                 .map_err(|_| DesktopCommandError::StateLockPoisoned.to_string())?;
             guard.set_locale(parsed);
         }
-        let main_visible = app
-            .get_webview_window("main")
+        let workspace_visible = app
+            .get_webview_window(WORKSPACE_WINDOW_LABEL)
             .and_then(|w| w.is_visible().ok())
-            .unwrap_or(true);
-        let _ = crate::tray::refresh_system_tray_menu(&app, parsed, main_visible);
-        Ok(crate::tray::build_tray_menu_model(parsed, main_visible))
+            .unwrap_or(false);
+        let _ = crate::tray::refresh_system_tray_menu(&app, parsed, workspace_visible);
+        Ok(crate::tray::build_tray_menu_model(parsed, workspace_visible))
     }
 }
 
 /// Standard Tauri v2 crate-internal runner registering commands via full crate paths.
 #[cfg(feature = "tauri-shell")]
 pub fn run() {
+    use tauri::Manager;
+
     let state = bootstrap_runtime_state();
     let initial_locale = state.locale;
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::commands::DesktopStateHandle::new(state))
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let closing_label = window.label();
+                let workspace_exists = app.get_webview_window(WORKSPACE_WINDOW_LABEL).is_some();
+                let settings_visible = app
+                    .get_webview_window(SETTINGS_WINDOW_LABEL)
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                match decide_window_close_action(
+                    closing_label,
+                    workspace_exists,
+                    settings_visible,
+                ) {
+                    WindowCloseAction::ExitApp => {
+                        api.prevent_close();
+                        app.exit(0);
+                    }
+                    WindowCloseAction::HideSettingsWindow => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowCloseAction::AllowClose => {
+                        if closing_label == WORKSPACE_WINDOW_LABEL {
+                            let locale = app
+                                .state::<crate::commands::DesktopStateHandle>()
+                                .inner
+                                .lock()
+                                .map(|guard| guard.locale)
+                                .unwrap_or_default();
+                            let _ = crate::tray::refresh_system_tray_menu(app, locale, false);
+                        }
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             crate::tray::setup_system_tray(app, initial_locale)?;
+
+            let startup_target = {
+                let state_handle = app.state::<crate::commands::DesktopStateHandle>();
+                let target = state_handle
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| resolve_startup_workspace_target(&mut guard).ok());
+                target
+            };
+
+            let app_handle = app.handle().clone();
+            match startup_target.and_then(|target| {
+                let parsed_url = Url::parse(&target.workspace_url).ok()?;
+                if !is_allowed_workspace_navigation_url(parsed_url.as_str()) {
+                    return None;
+                }
+                Some((target.window_label, parsed_url))
+            }) {
+                Some((window_label, parsed_url)) => {
+                    let window_title = PRODUCT_NAME.to_string();
+                    // Dispatch off the Win32 main UI / WebView2 STA thread (wry#583).
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let open_result = open_or_focus_workspace_window_blocking(
+                            app_handle.clone(),
+                            window_label,
+                            window_title,
+                            parsed_url,
+                            false,
+                        );
+                        match open_result {
+                            Ok(()) => {
+                                let locale = app_handle
+                                    .state::<crate::commands::DesktopStateHandle>()
+                                    .inner
+                                    .lock()
+                                    .map(|guard| guard.locale)
+                                    .unwrap_or(initial_locale);
+                                let _ = crate::tray::refresh_system_tray_menu(
+                                    &app_handle,
+                                    locale,
+                                    true,
+                                );
+                            }
+                            Err(_) => {
+                                show_settings_window_fallback(&app_handle, initial_locale);
+                            }
+                        }
+                    });
+                }
+                None => {
+                    show_settings_window_fallback(&app_handle, initial_locale);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -434,6 +602,67 @@ mod tests {
         assert_eq!(
             cell2_target.workspace_url,
             "https://agent.cell2.example.invalid/"
+        );
+
+        let startup_target = resolve_startup_workspace_target(&mut state)
+            .expect("startup workspace target must resolve active region");
+        assert_eq!(startup_target.window_label, WORKSPACE_WINDOW_LABEL);
+        assert_eq!(startup_target.region_id, "cell2");
+        assert_eq!(
+            startup_target.workspace_url,
+            "https://agent.cell2.example.invalid/"
+        );
+        assert!(is_allowed_workspace_navigation_url(
+            &startup_target.workspace_url
+        ));
+    }
+
+    #[test]
+    fn window_close_action_matrix_prevents_zombies_and_protects_active_workspace() {
+        // Closing workspace window: exits when settings hidden; allows close when settings visible.
+        assert_eq!(
+            decide_window_close_action(WORKSPACE_WINDOW_LABEL, true, false),
+            WindowCloseAction::ExitApp
+        );
+        assert_eq!(
+            decide_window_close_action(WORKSPACE_WINDOW_LABEL, false, false),
+            WindowCloseAction::ExitApp
+        );
+        assert_eq!(
+            decide_window_close_action(WORKSPACE_WINDOW_LABEL, true, true),
+            WindowCloseAction::AllowClose
+        );
+        assert_eq!(
+            decide_window_close_action(WORKSPACE_WINDOW_LABEL, false, true),
+            WindowCloseAction::AllowClose
+        );
+
+        // Closing settings ("main") window: hides while workspace exists; exits when workspace absent.
+        assert_eq!(
+            decide_window_close_action(SETTINGS_WINDOW_LABEL, true, true),
+            WindowCloseAction::HideSettingsWindow
+        );
+        assert_eq!(
+            decide_window_close_action(SETTINGS_WINDOW_LABEL, true, false),
+            WindowCloseAction::HideSettingsWindow
+        );
+        assert_eq!(
+            decide_window_close_action(SETTINGS_WINDOW_LABEL, false, true),
+            WindowCloseAction::ExitApp
+        );
+        assert_eq!(
+            decide_window_close_action(SETTINGS_WINDOW_LABEL, false, false),
+            WindowCloseAction::ExitApp
+        );
+
+        // Any unknown window label closes normally.
+        assert_eq!(
+            decide_window_close_action("auxiliary-dialog", true, false),
+            WindowCloseAction::AllowClose
+        );
+        assert_eq!(
+            decide_window_close_action("", false, false),
+            WindowCloseAction::AllowClose
         );
     }
 

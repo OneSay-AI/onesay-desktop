@@ -1161,27 +1161,27 @@ export function buildTrayMenuModel(locale = "en", mainWindowVisible = true) {
   const labelsByLocale = {
     en: {
       tooltip: "OneSay Desktop",
-      toggle: mainWindowVisible ? "Hide Main Window" : "Show Main Window",
+      toggle: mainWindowVisible ? "Hide Workspace" : "Show Workspace",
       quickNewChat: "Quick New Chat",
-      openSettings: "Open Settings",
+      openSettings: "Desktop Settings",
       checkStatus: "Check Status",
       quit: "Quit OneSay Desktop",
     },
     "zh-CN": {
       tooltip: "OneSay Desktop - \u684c\u9762\u4f34\u4fa3",
-      toggle: mainWindowVisible ? "\u9690\u85cf\u4e3b\u7a97\u53e3" : "\u663e\u793a\u4e3b\u7a97\u53e3",
+      toggle: mainWindowVisible ? "\u9690\u85cf\u5de5\u4f5c\u53f0" : "\u663e\u793a\u5de5\u4f5c\u53f0",
       quickNewChat: "\u5feb\u901f\u65b0\u5efa\u5bf9\u8bdd",
-      openSettings: "\u6253\u5f00\u8bbe\u7f6e",
+      openSettings: "\u684c\u9762\u7aef\u8bbe\u7f6e",
       checkStatus: "\u68c0\u67e5\u72b6\u6001",
       quit: "\u9000\u51fa OneSay Desktop",
     },
     ja: {
       tooltip: "OneSay Desktop - \u30c7\u30b9\u30af\u30c8\u30c3\u30d7\u30b3\u30f3\u30d1\u30cb\u30aa\u30f3",
       toggle: mainWindowVisible
-        ? "\u30e1\u30a4\u30f3\u30a6\u30a3\u30f3\u30c9\u30a6\u3092\u96a0\u3059"
-        : "\u30e1\u30a4\u30f3\u30a6\u30a3\u30f3\u30c9\u30a6\u3092\u8868\u793a",
+        ? "\u30ef\u30fc\u30af\u30b9\u30da\u30fc\u30b9\u3092\u96a0\u3059"
+        : "\u30ef\u30fc\u30af\u30b9\u30da\u30fc\u30b9\u3092\u8868\u793a",
       quickNewChat: "\u65b0\u3057\u3044\u30c1\u30e3\u30c3\u30c8\u3092\u4f5c\u6210",
-      openSettings: "\u8a2d\u5b9a\u3092\u958b\u304f",
+      openSettings: "\u30c7\u30b9\u30af\u30c8\u30c3\u30d7\u8a2d\u5b9a",
       checkStatus: "\u30b9\u30c6\u30fc\u30bf\u30b9\u3092\u78ba\u8a8d",
       quit: "OneSay Desktop \u3092\u7d42\u4e86",
     },

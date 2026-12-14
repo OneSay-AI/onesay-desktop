@@ -151,41 +151,45 @@ pub fn tray_label_for_action(
     match (locale, action) {
         (DesktopLocale::En, TrayAction::ToggleMainWindow) => {
             if main_window_visible {
-                "Hide Main Window"
+                "Hide Workspace"
             } else {
-                "Show Main Window"
+                "Show Workspace"
             }
         }
         (DesktopLocale::En, TrayAction::QuickNewChat) => "Quick New Chat",
-        (DesktopLocale::En, TrayAction::OpenSettings) => "Open Settings",
+        (DesktopLocale::En, TrayAction::OpenSettings) => "Desktop Settings",
         (DesktopLocale::En, TrayAction::CheckStatus) => "Check Status",
         (DesktopLocale::En, TrayAction::Quit) => "Quit OneSay Desktop",
 
         (DesktopLocale::ZhCn, TrayAction::ToggleMainWindow) => {
             if main_window_visible {
-                "\u{9690}\u{85cf}\u{4e3b}\u{7a97}\u{53e3}"
+                "\u{9690}\u{85cf}\u{5de5}\u{4f5c}\u{53f0}"
             } else {
-                "\u{663e}\u{793a}\u{4e3b}\u{7a97}\u{53e3}"
+                "\u{663e}\u{793a}\u{5de5}\u{4f5c}\u{53f0}"
             }
         }
         (DesktopLocale::ZhCn, TrayAction::QuickNewChat) => {
             "\u{5feb}\u{901f}\u{65b0}\u{5efa}\u{5bf9}\u{8bdd}"
         }
-        (DesktopLocale::ZhCn, TrayAction::OpenSettings) => "\u{6253}\u{5f00}\u{8bbe}\u{7f6e}",
+        (DesktopLocale::ZhCn, TrayAction::OpenSettings) => {
+            "\u{684c}\u{9762}\u{7aef}\u{8bbe}\u{7f6e}"
+        }
         (DesktopLocale::ZhCn, TrayAction::CheckStatus) => "\u{68c0}\u{67e5}\u{72b6}\u{6001}",
         (DesktopLocale::ZhCn, TrayAction::Quit) => "\u{9000}\u{51fa} OneSay Desktop",
 
         (DesktopLocale::Ja, TrayAction::ToggleMainWindow) => {
             if main_window_visible {
-                "\u{30e1}\u{30a4}\u{30f3}\u{30a6}\u{30a3}\u{30f3}\u{30c9}\u{30a6}\u{3092}\u{96a0}\u{3059}"
+                "\u{30ef}\u{30fc}\u{30af}\u{30b9}\u{30da}\u{30fc}\u{30b9}\u{3092}\u{96a0}\u{3059}"
             } else {
-                "\u{30e1}\u{30a4}\u{30f3}\u{30a6}\u{30a3}\u{30f3}\u{30c9}\u{30a6}\u{3092}\u{8868}\u{793a}"
+                "\u{30ef}\u{30fc}\u{30af}\u{30b9}\u{30da}\u{30fc}\u{30b9}\u{3092}\u{8868}\u{793a}"
             }
         }
         (DesktopLocale::Ja, TrayAction::QuickNewChat) => {
             "\u{65b0}\u{3057}\u{3044}\u{30c1}\u{30e3}\u{30c3}\u{30c8}\u{3092}\u{4f5c}\u{6210}"
         }
-        (DesktopLocale::Ja, TrayAction::OpenSettings) => "\u{8a2d}\u{5b9a}\u{3092}\u{958b}\u{304f}",
+        (DesktopLocale::Ja, TrayAction::OpenSettings) => {
+            "\u{30c7}\u{30b9}\u{30af}\u{30c8}\u{30c3}\u{30d7}\u{8a2d}\u{5b9a}"
+        }
         (DesktopLocale::Ja, TrayAction::CheckStatus) => {
             "\u{30b9}\u{30c6}\u{30fc}\u{30bf}\u{30b9}\u{3092}\u{78ba}\u{8a8d}"
         }
@@ -287,13 +291,90 @@ pub fn refresh_system_tray_menu(
 }
 
 #[cfg(feature = "tauri-shell")]
-fn focus_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+fn focus_settings_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     use tauri::Manager;
-    let window = app.get_webview_window("main")?;
+    let window = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL)?;
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
     Some(window)
+}
+
+#[cfg(feature = "tauri-shell")]
+fn show_or_reopen_workspace_window(app: &tauri::AppHandle) {
+    use crate::commands::DesktopStateHandle;
+    use crate::{
+        is_allowed_workspace_navigation_url, resolve_startup_workspace_target,
+        WORKSPACE_WINDOW_LABEL,
+    };
+    use tauri::Manager;
+
+    let current_locale = app
+        .state::<DesktopStateHandle>()
+        .inner
+        .lock()
+        .map(|guard| guard.locale)
+        .unwrap_or_default();
+
+    if let Some(workspace_win) = app.get_webview_window(WORKSPACE_WINDOW_LABEL) {
+        let _ = workspace_win.unminimize();
+        let _ = workspace_win.show();
+        let _ = workspace_win.set_focus();
+        let _ = refresh_system_tray_menu(app, current_locale, true);
+        return;
+    }
+
+    let target = {
+        let state_handle = app.state::<DesktopStateHandle>();
+        let resolved = state_handle
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut guard| resolve_startup_workspace_target(&mut guard).ok());
+        resolved
+    };
+
+    let Some(target) = target else {
+        let _ = focus_settings_window(app);
+        let _ = refresh_system_tray_menu(app, current_locale, false);
+        return;
+    };
+
+    let Ok(parsed_url) = Url::parse(&target.workspace_url) else {
+        let _ = focus_settings_window(app);
+        let _ = refresh_system_tray_menu(app, current_locale, false);
+        return;
+    };
+    if !is_allowed_workspace_navigation_url(parsed_url.as_str()) {
+        let _ = focus_settings_window(app);
+        let _ = refresh_system_tray_menu(app, current_locale, false);
+        return;
+    }
+
+    let app_handle = app.clone();
+    let window_label = target.window_label;
+    let title = PRODUCT_NAME.to_string();
+    // Dispatch off the Win32 main UI / tray event loop to avoid wry#583 WebView2 deadlock.
+    tauri::async_runtime::spawn_blocking(move || {
+        let opened = crate::open_or_focus_workspace_window_blocking(
+            app_handle.clone(),
+            window_label,
+            title,
+            parsed_url,
+            false,
+        )
+        .is_ok();
+        let latest_locale = app_handle
+            .state::<DesktopStateHandle>()
+            .inner
+            .lock()
+            .map(|guard| guard.locale)
+            .unwrap_or(current_locale);
+        if !opened {
+            let _ = focus_settings_window(&app_handle);
+        }
+        let _ = refresh_system_tray_menu(&app_handle, latest_locale, opened);
+    });
 }
 
 #[cfg(feature = "tauri-shell")]
@@ -302,10 +383,10 @@ fn handle_native_tray_action(app: &tauri::AppHandle, action: TrayAction) {
     use crate::{is_allowed_workspace_navigation_url, WORKSPACE_WINDOW_LABEL};
     use tauri::{Emitter, Manager};
 
-    let main_visible = app
-        .get_webview_window("main")
+    let workspace_visible = app
+        .get_webview_window(WORKSPACE_WINDOW_LABEL)
         .and_then(|w| w.is_visible().ok())
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     let (plan, locale) = {
         let state_handle = app.state::<DesktopStateHandle>();
@@ -313,7 +394,7 @@ fn handle_native_tray_action(app: &tauri::AppHandle, action: TrayAction) {
             return;
         };
         let locale = guard.locale;
-        match plan_tray_action(action, main_visible, &guard) {
+        match plan_tray_action(action, workspace_visible, &guard) {
             Ok(plan) => (plan, locale),
             Err(_) => return,
         }
@@ -321,12 +402,11 @@ fn handle_native_tray_action(app: &tauri::AppHandle, action: TrayAction) {
 
     match plan {
         TrayDispatchPlan::ShowMainWindow => {
-            let _ = focus_main_window(app);
-            let _ = refresh_system_tray_menu(app, locale, true);
+            show_or_reopen_workspace_window(app);
         }
         TrayDispatchPlan::HideMainWindow => {
-            if let Some(main_win) = app.get_webview_window("main") {
-                let _ = main_win.hide();
+            if let Some(workspace_win) = app.get_webview_window(WORKSPACE_WINDOW_LABEL) {
+                let _ = workspace_win.hide();
             }
             let _ = refresh_system_tray_menu(app, locale, false);
         }
@@ -347,19 +427,29 @@ fn handle_native_tray_action(app: &tauri::AppHandle, action: TrayAction) {
             // Dispatch off the Win32 main UI / tray event loop to avoid wry#583 WebView2 deadlock.
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = crate::open_or_focus_workspace_window_blocking(
-                    app_handle,
+                    app_handle.clone(),
                     window_label,
                     title,
                     parsed_url,
                     true,
                 );
+                let visible = app_handle
+                    .get_webview_window(WORKSPACE_WINDOW_LABEL)
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                let latest_locale = app_handle
+                    .state::<DesktopStateHandle>()
+                    .inner
+                    .lock()
+                    .map(|guard| guard.locale)
+                    .unwrap_or(locale);
+                let _ = refresh_system_tray_menu(&app_handle, latest_locale, visible);
             });
         }
         TrayDispatchPlan::FocusMainWindowAndEmitEvent { event_name } => {
-            if let Some(main_win) = focus_main_window(app) {
-                let _ = main_win.emit(&event_name, ());
+            if let Some(settings_win) = focus_settings_window(app) {
+                let _ = settings_win.emit(&event_name, ());
             }
-            let _ = refresh_system_tray_menu(app, locale, true);
         }
         TrayDispatchPlan::QuitApplication => {
             app.exit(0);
@@ -376,6 +466,16 @@ pub fn setup_system_tray(app: &tauri::App, locale: DesktopLocale) -> tauri::Resu
         .menu(&menu)
         .tooltip(&model.tooltip)
         .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_or_reopen_workspace_window(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| {
             if let Some(action) = TrayAction::from_id(event.id().as_ref()) {
                 handle_native_tray_action(app, action);
@@ -429,9 +529,49 @@ mod tests {
                 assert!(!item.label.trim().is_empty());
                 assert!(!item.label.contains(&forbidden_zh));
                 assert!(!item.label.contains(forbidden_honorific));
+                assert!(!item.label.ends_with("..."));
+                assert!(!item.label.ends_with('\u{2026}'));
                 assert_eq!(TrayAction::from_id(&item.id), Some(item.action));
             }
         }
+
+        // Exact trilingual single-window workspace & desktop settings labels.
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::En, TrayAction::ToggleMainWindow, true),
+            "Hide Workspace"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::En, TrayAction::ToggleMainWindow, false),
+            "Show Workspace"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::En, TrayAction::OpenSettings, true),
+            "Desktop Settings"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::ZhCn, TrayAction::ToggleMainWindow, true),
+            "\u{9690}\u{85cf}\u{5de5}\u{4f5c}\u{53f0}"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::ZhCn, TrayAction::ToggleMainWindow, false),
+            "\u{663e}\u{793a}\u{5de5}\u{4f5c}\u{53f0}"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::ZhCn, TrayAction::OpenSettings, true),
+            "\u{684c}\u{9762}\u{7aef}\u{8bbe}\u{7f6e}"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::Ja, TrayAction::ToggleMainWindow, true),
+            "\u{30ef}\u{30fc}\u{30af}\u{30b9}\u{30da}\u{30fc}\u{30b9}\u{3092}\u{96a0}\u{3059}"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::Ja, TrayAction::ToggleMainWindow, false),
+            "\u{30ef}\u{30fc}\u{30af}\u{30b9}\u{30da}\u{30fc}\u{30b9}\u{3092}\u{8868}\u{793a}"
+        );
+        assert_eq!(
+            tray_label_for_action(DesktopLocale::Ja, TrayAction::OpenSettings, true),
+            "\u{30c7}\u{30b9}\u{30af}\u{30c8}\u{30c3}\u{30d7}\u{8a2d}\u{5b9a}"
+        );
 
         assert_eq!(DesktopLocale::from_tag("zh-Hans"), DesktopLocale::ZhCn);
         assert_eq!(DesktopLocale::from_tag("ja-JP"), DesktopLocale::Ja);
