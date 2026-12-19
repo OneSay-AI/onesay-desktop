@@ -1,0 +1,37 @@
+[package]
+name = "onesay-sdk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "OneSay Rust SDK: Control API client over ureq (HTTPS/rustls by default), audited RustCrypto/zeroize/subtle primitives, canonical Consent & webhooks, RFC 8628 hardware pairing, and LiveKit-native RTC TokenSource composition."
+repository = "https://github.com/OneSay-AI/onesay-rust-sdk"
+homepage = "https://developers.onesay.com"
+readme = "README.md"
+
+[lib]
+name = "onesay_sdk"
+path = "src/lib.rs"
+
+[features]
+default = ["rustls"]
+# Enables built-in HTTPS/TLS support in `StdHttpTransport` via `ureq`'s `rustls`
+# (`ring` + `webpki-roots`) stack. Disable with `default-features = false` if you inject
+# a custom `HttpTransport` (for example `reqwest` or `hyper`) and want the minimal
+# pure-Rust HTTP-only dependency closure.
+rustls = ["ureq/rustls"]
+# Optional marker feature for LiveKit Room composition helpers and examples.
+# Applications add the unmodified upstream `livekit` crate (https://github.com/livekit/rust-sdks)
+# to their own Cargo.toml so `onesay-sdk` stays decoupled from host audio/media crates.
+livekit = []
+
+[dependencies]
+base64 = "0.23"
+getrandom = "0.2"
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2.6"
+time = { version = "0.3", default-features = false, features = ["parsing"] }
+ureq = { version = "3.5", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }

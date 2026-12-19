@@ -136,7 +136,10 @@ impl OfflineEngineManager {
     }
 
     pub fn is_enabled(&self) -> bool {
-        matches!(self.state, OfflineEngineState::Installed { enabled: true, .. })
+        matches!(
+            self.state,
+            OfflineEngineState::Installed { enabled: true, .. }
+        )
     }
 
     /// Validates pack URL against `EndpointGuardPolicy`, SHA-256 format, normalized prohibited
@@ -471,7 +474,10 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub fn is_valid_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub fn normalize_prohibited_token(input: &str) -> String {
@@ -720,7 +726,9 @@ mod tests {
             manager.begin_or_resume_download(&manifest, &guard).unwrap(),
             10
         );
-        manager.record_download_progress(manifest.size_bytes).unwrap();
+        manager
+            .record_download_progress(manifest.size_bytes)
+            .unwrap();
         manager
             .verify_and_install_bytes(&archive_bytes, &payloads)
             .unwrap();
@@ -809,7 +817,9 @@ mod tests {
         let mut manager = OfflineEngineManager::new();
 
         manager.begin_or_resume_download(&manifest, &guard).unwrap();
-        manager.record_download_progress(manifest.size_bytes).unwrap();
+        manager
+            .record_download_progress(manifest.size_bytes)
+            .unwrap();
         payloads.insert(
             "cleanroom-python-runtime".to_string(),
             b"tampered-component-bytes".to_vec(),

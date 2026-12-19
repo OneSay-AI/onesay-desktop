@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Least-privilege capability set for OneSay Desktop main window. High-risk local operations are never exposed via generic shell or filesystem plugins; they are mediated exclusively by Rust approval_gate and computer_use_helper commands.",
+  "description": "Least-privilege capability set for OneSay Desktop main window. High-risk local operations are never exposed via generic shell or filesystem plugins; they are mediated exclusively by Rust approval_gate, computer_use_server, and computer_use_helper commands. The updater, opener, single-instance, deep-link, notification, log, store, and autostart plugins are driven from Rust only (install after explicit user confirmation, system browser hand-off for external links and desktop OAuth, second-instance focus, validated onesay:// callback routing, sanitized native desktop notifications, Rust-only store sync, and opt-in autostart), so no webview receives their plugin IPC commands.",
   "windows": [
     "main"
   ],
@@ -9,7 +9,6 @@
     "core:default",
     "core:window:allow-set-title",
     "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "updater:default"
+    "core:window:allow-set-focus"
   ]
 }

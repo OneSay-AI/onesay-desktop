@@ -1,6 +1,11 @@
+// Derived from upstream source under the Apache License 2.0; see THIRD_PARTY_NOTICES in the public
+// export for the project, release and upstream files. Changed by OneSay (Apache-2.0 section 4(b)):
+// rewritten for OneSay Desktop; the upstream behaviour it follows is kept.
 // Pure ESM contract definitions and deterministic runtime validators mirrored 1:1 with
 // src-tauri/src/{endpoint_guard,approval_gate,offline_engine,local_channel_bridge}.rs.
 // Zero external dependencies; consumed by the standalone desktop companion UI, TypeScript shell contracts, and CI specs.
+
+import { isCloudMetadataHostName, isReservedHostName } from "./ssrf-reserved-hosts.generated.mjs";
 
 export const APP_BUNDLE_ID = "com.onesay.agent.desktop";
 export const PRODUCT_NAME = "OneSay Desktop";
@@ -12,6 +17,22 @@ export const DEFAULT_OUTBOUND_PREVIEW_BYTES = 240;
 export const MAX_RECIPIENT_HANDLE_BYTES = 256;
 
 export const SUPPORTED_LOCALES = Object.freeze(["en", "zh-CN", "ja"]);
+
+export const CLOSE_WINDOW_ACTIONS = Object.freeze(["ask", "minimize_to_tray", "quit"]);
+export const DEFAULT_CLOSE_WINDOW_ACTION = "ask";
+
+/**
+ * Normalizes a persisted or IPC close-window action string to its canonical wire value
+ * (`ask` | `minimize_to_tray` | `quit`), accepting kebab-case aliases and failing closed (`null`)
+ * on unknown values. Mirrors Rust `desktop_prefs::CloseWindowAction`.
+ */
+export function normalizeCloseWindowAction(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (norm === "ask") return "ask";
+  if (norm === "minimize_to_tray" || norm === "minimize-to-tray") return "minimize_to_tray";
+  if (norm === "quit" || norm === "stop-service" || norm === "stop_service") return "quit";
+  return null;
+}
 
 export const DESKTOP_IPC_COMMANDS = Object.freeze({
   GET_DESKTOP_STATUS: "get_desktop_status",
@@ -25,8 +46,59 @@ export const DESKTOP_IPC_COMMANDS = Object.freeze({
   GET_LOCAL_DIAGNOSTICS: "get_local_diagnostics",
   GET_TRAY_MENU_MODEL: "get_tray_menu_model",
   SET_DESKTOP_LOCALE: "set_desktop_locale",
+  GET_CLOSE_WINDOW_ACTION: "get_close_window_action",
+  SET_CLOSE_WINDOW_ACTION: "set_close_window_action",
+  ACK_CLOSE_WINDOW_REQUEST: "ack_close_window_request",
+  MINIMIZE_WORKSPACE_TO_TRAY: "minimize_workspace_to_tray",
+  CANCEL_CLOSE_WINDOW_REQUEST: "cancel_close_window_request",
+  QUIT_DESKTOP_APP: "quit_desktop_app",
   VALIDATE_UPDATER_MANIFEST: "validate_updater_manifest",
+  GET_DESKTOP_UPDATE_STATUS: "get_desktop_update_status",
+  CHECK_DESKTOP_UPDATE: "check_desktop_update",
+  INSTALL_DESKTOP_UPDATE: "install_desktop_update",
+  RESTART_DESKTOP_TO_APPLY_UPDATE: "restart_desktop_to_apply_update",
+  GET_THIRD_PARTY_NOTICES: "get_third_party_notices",
+  // The local Computer Use switch (Rust `computer_use_server::{get_computer_use_policy_status, set_computer_use_enabled}`).
+  GET_COMPUTER_USE_POLICY_STATUS: "get_computer_use_policy_status",
+  SET_COMPUTER_USE_ENABLED: "set_computer_use_enabled",
+  // RFC 8628 desktop device pairing & OS keyring credential management (Rust `device_pairing::shell`).
+  GET_DEVICE_PAIRING_STATUS: "get_device_pairing_status",
+  START_DEVICE_PAIRING: "start_device_pairing",
+  CANCEL_DEVICE_PAIRING: "cancel_device_pairing",
+  OPEN_DEVICE_PAIRING_VERIFICATION: "open_device_pairing_verification",
+  UNPAIR_DESKTOP_DEVICE: "unpair_desktop_device",
+  CLEAR_DESKTOP_DEVICE_CREDENTIALS: "clear_desktop_device_credentials",
 });
+
+/**
+ * The third-party license notices bundled with the installer (DR-222), in display order, mirroring Rust
+ * `third_party_notices::THIRD_PARTY_NOTICE_FILES`; each id's label is `settings.licenses.<id>`.
+ */
+export const THIRD_PARTY_NOTICE_IDS = Object.freeze(["upstream", "rust", "npm"]);
+
+/**
+ * Events the Rust shell emits to the local settings window when the stock Tauri updater
+ * (`tauri-plugin-updater`) changes state, mirroring `app_updater.rs`.
+ */
+export const UPDATER_EVENT_NAMES = Object.freeze({
+  STATE: "desktop://updater-state",
+  AVAILABLE: "desktop://updater-available",
+});
+
+/**
+ * Updater states reported by `get_desktop_update_status`, mirroring Rust `app_updater::DesktopUpdateState`.
+ */
+export const DESKTOP_UPDATE_STATES = Object.freeze([
+  "disabled",
+  "idle",
+  "checking",
+  "up_to_date",
+  "available",
+  "downloading",
+  "installing",
+  "restart_required",
+  "failed",
+]);
 
 export const TRAY_MENU_ACTIONS = Object.freeze([
   "tray.toggle_main_window",
@@ -36,9 +108,46 @@ export const TRAY_MENU_ACTIONS = Object.freeze([
   "tray.quit",
 ]);
 
+/**
+ * Computer Use events the host emits to the local `main` window (Rust `computer_use_host::approval::CARD_OPENED_EVENT` /
+ * `CARD_CLOSED_EVENT`): reload pending approvals so a new card is shown or a stopped/expired card clears immediately.
+ */
+export const COMPUTER_USE_EVENT_NAMES = Object.freeze({
+  CARD_OPENED: "desktop://computer-use-card-opened",
+  CARD_CLOSED: "desktop://computer-use-card-closed",
+});
+
+/**
+ * Events emitted strictly to the local `main` window when desktop device pairing or the
+ * device channel state changes (Rust `device_pairing::DEVICE_PAIRING_STATE_EVENT`).
+ */
+export const DEVICE_PAIRING_EVENT_NAMES = Object.freeze({
+  STATE: "desktop://device-pairing-state",
+});
+
+export const DEVICE_PAIRING_PHASES = Object.freeze([
+  "unpaired",
+  "pairing",
+  "paired",
+  "denied",
+  "expired",
+  "revoked",
+  "unsupported",
+  "error",
+]);
+
+export const DEVICE_CHANNEL_STATES = Object.freeze([
+  "stopped",
+  "connecting",
+  "connected",
+  "replaced",
+  "revoked",
+]);
+
 export const TRAY_EVENT_NAMES = Object.freeze({
   OPEN_SETTINGS: "desktop://tray-open-settings",
   CHECK_STATUS: "desktop://tray-check-status",
+  CLOSE_REQUESTED: "desktop://close-requested",
 });
 
 export const REQUIRED_UPDATER_PLATFORMS = Object.freeze([
@@ -54,6 +163,9 @@ export const HIGH_RISK_ACTION_KINDS = Object.freeze([
   "browser_authenticated_form_submit",
   "personal_channel_send_message",
   "sensitive_workspace_mutation",
+  // Computer Use (Rust `HighRiskActionKind::ComputerUse*`): their grants stay in Rust; the card only decides.
+  "computer_use_observe",
+  "computer_use_input",
 ]);
 
 export const LOCAL_BRIDGE_CHANNELS = Object.freeze([
@@ -85,10 +197,10 @@ export const ALLOWED_SPDX_LICENSES = Object.freeze([
 ]);
 
 // Normalized prohibited component markers (evaluated after stripping '-', '_', '.', '/', '\\', and whitespace).
-const PROHIBITED_NORMALIZED_MARKERS = Object.freeze([
+const PROHIBITED_NORMALIZED_MARKERS = /*#__PURE__*/ Object.freeze([
   ["py", "voip"].join(""),
-  "pdfen",
-  "pdfzh",
+  ["pdf", "en"].join(""),
+  ["pdf", "zh"].join(""),
   ["uni", "font"].join(""),
 ]);
 
@@ -140,8 +252,7 @@ function trimUnicodeWhitespace(text) {
 
 /**
  * Rejects restricted personal token-plan keys (case-insensitive) across raw input
- * and iteratively percent-decoded forms (catching single/double encoding such as `sk%2dsp%2d*`
- * or `%73%6b-sp-*`) matching Rust `endpoint_guard::contains_forbidden_token_plan_key`.
+ * and iteratively percent-decoded forms matching Rust `endpoint_guard::contains_forbidden_token_plan_key`.
  */
 export function containsForbiddenTokenPlanKey(input) {
   let current = String(input ?? "");
@@ -195,19 +306,186 @@ export function normalizeFqdnHost(raw) {
 }
 
 export function isLocalHost(host) {
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "localdomain" ||
-    host.endsWith(".localdomain") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".arpa")
-  );
+  return isReservedHostName(host) || isCloudMetadataHostName(host);
 }
 
 function matchesSuffix(host, suffix) {
   return host === suffix || host.endsWith(`.${suffix}`);
+}
+
+// Characters never allowed in an updater release origin or in a URL matched against one:
+// ASCII controls, space, backslash, percent-encoding, query and fragment delimiters.
+// eslint-disable-next-line no-control-regex
+const RELEASE_ORIGIN_FORBIDDEN_CHARS = /[\x00-\x20\x7f\\%?#]/u;
+
+function splitHttpsAuthorityAndPath(trimmed) {
+  if (!trimmed.startsWith("https://")) return null;
+  const rest = trimmed.slice("https://".length);
+  const slash = rest.indexOf("/");
+  const authority = slash === -1 ? rest : rest.slice(0, slash);
+  const path = slash === -1 ? "" : rest.slice(slash);
+  return { authority, path };
+}
+
+/**
+ * Parses one `updater_release_origins` catalog entry: an `https://` DNS origin with an optional
+ * path scope such as a release channel's download root (for example
+ * `https://releases.example.com/desktop`). Mirrors Rust `endpoint_guard::UpdaterReleaseOrigin::parse`
+ * 1:1: no userinfo, port, query, fragment, percent-encoding, backslash, traversal, IP literal,
+ * local host, legacy domain, or restricted token-plan key; every path segment is a safe
+ * `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` segment; one trailing slash is dropped.
+ */
+export function parseUpdaterReleaseOrigin(raw) {
+  const invalid = (reason) => ({ ok: false, code: "invalid_updater_release_origin", reason });
+  if (typeof raw !== "string") return invalid(`Updater release origin must be a string (got ${typeof raw})`);
+  const trimmed = raw.trim();
+  if (!trimmed) return invalid("Updater release origin must not be empty");
+  if (containsForbiddenTokenPlanKey(trimmed)) {
+    return {
+      ok: false,
+      code: "token_plan_key_forbidden",
+      reason: "Restricted personal token-plan keys are strictly forbidden",
+    };
+  }
+  if (RELEASE_ORIGIN_FORBIDDEN_CHARS.test(trimmed) || trimmed.includes("..")) {
+    return invalid(
+      `Updater release origin must not contain whitespace, control characters, backslashes, percent-encoding, query, fragment, or traversal: ${trimmed}`,
+    );
+  }
+  const split = splitHttpsAuthorityAndPath(trimmed);
+  if (!split) return invalid(`Updater release origin must start with https:// (${trimmed})`);
+  if (!split.authority || split.authority.includes("@") || split.authority.includes(":")) {
+    return invalid(`Updater release origin must not carry userinfo or a port: ${trimmed}`);
+  }
+  const host = normalizeFqdnHost(split.authority);
+  if (!host) return invalid(`Updater release origin host must be a DNS domain: ${trimmed}`);
+  if (isLocalHost(host)) {
+    return { ok: false, code: "local_host_forbidden", reason: `Local host forbidden: ${host}` };
+  }
+  if (isForbiddenLegacyHost(host)) {
+    return { ok: false, code: "legacy_domain_forbidden", reason: "Legacy domain is permanently forbidden" };
+  }
+  let pathPrefix = split.path.endsWith("/") ? split.path.slice(0, -1) : split.path;
+  if (pathPrefix && !pathPrefix.slice(1).split("/").every((seg) => SAFE_RELEASE_SEGMENT_PATTERN.test(seg))) {
+    return invalid(`Updater release origin path segments must be safe release segments: ${trimmed}`);
+  }
+  if (pathPrefix === "/") pathPrefix = "";
+  return { ok: true, origin: { host, pathPrefix, value: `https://${host}${pathPrefix}` } };
+}
+
+/**
+ * Parses a list of `updater_release_origins` entries, failing closed on the first invalid entry.
+ */
+export function parseUpdaterReleaseOrigins(rawList) {
+  if (!Array.isArray(rawList)) {
+    return {
+      ok: false,
+      code: "invalid_updater_release_origin",
+      reason: "updater_release_origins must be an array of strings",
+    };
+  }
+  const origins = [];
+  for (const raw of rawList) {
+    const parsed = parseUpdaterReleaseOrigin(raw);
+    if (!parsed.ok) return parsed;
+    if (!origins.some((o) => o.value === parsed.origin.value)) origins.push(parsed.origin);
+  }
+  return { ok: true, origins };
+}
+
+/**
+ * Returns whether `rawUrl` is a flat `https://` URL strictly inside the parsed release origin:
+ * same host, path below the origin's path scope at a `/` boundary, at least one further path
+ * segment, every remaining segment a safe release segment, and no userinfo, port, query,
+ * fragment, percent-encoding, backslash, or traversal. Mirrors Rust
+ * `endpoint_guard::UpdaterReleaseOrigin::contains_url`.
+ */
+export function isWithinUpdaterReleaseOrigin(rawUrl, origin) {
+  if (!origin || typeof origin.host !== "string" || typeof origin.pathPrefix !== "string") return false;
+  const trimmed = String(rawUrl ?? "").trim();
+  if (RELEASE_ORIGIN_FORBIDDEN_CHARS.test(trimmed) || trimmed.includes("..")) return false;
+  const split = splitHttpsAuthorityAndPath(trimmed);
+  if (!split || !split.authority || split.authority.includes("@") || split.authority.includes(":")) return false;
+  if (normalizeFqdnHost(split.authority) !== origin.host) return false;
+  const scope = `${origin.pathPrefix}/`;
+  if (!split.path.startsWith(scope)) return false;
+  const remainder = split.path.slice(scope.length);
+  if (!remainder) return false;
+  return remainder.split("/").every((seg) => SAFE_RELEASE_SEGMENT_PATTERN.test(seg));
+}
+
+/**
+ * Validates the catalog's `default_region` / `auto_region_order` pair, mirroring Rust
+ * `commands::resolve_catalog_default_region`. `default_region` is `"auto"` or a region key.
+ * `auto_region_order` (optional) lists region keys, each present exactly once. With `"auto"` and
+ * more than one region, `auto_region_order` is required so the startup region never depends on
+ * key order.
+ */
+export function validateCatalogRegionDefaults(catalog) {
+  const regions = catalog?.regions;
+  if (!regions || typeof regions !== "object" || Array.isArray(regions)) {
+    return { ok: false, code: "invalid_regions", reason: "regions must be a non-empty object" };
+  }
+  const regionIds = Object.keys(regions);
+  if (regionIds.length === 0) {
+    return { ok: false, code: "invalid_regions", reason: "regions must define at least one regional profile" };
+  }
+  const defaultRegion = typeof catalog.default_region === "string" ? catalog.default_region.trim() : "";
+  if (!defaultRegion || (defaultRegion !== "auto" && !Object.hasOwn(regions, defaultRegion))) {
+    return {
+      ok: false,
+      code: "unknown_default_region",
+      reason: `default_region '${String(catalog.default_region ?? "")}' must be "auto" or an existing region key`,
+    };
+  }
+  const rawOrder = catalog.auto_region_order;
+  if (rawOrder !== undefined && !Array.isArray(rawOrder)) {
+    return { ok: false, code: "invalid_auto_region_order", reason: "auto_region_order must be an array when present" };
+  }
+  const order = [];
+  for (const entry of rawOrder ?? []) {
+    const id = typeof entry === "string" ? entry.trim() : "";
+    if (!id || !Object.hasOwn(regions, id)) {
+      return {
+        ok: false,
+        code: "invalid_auto_region_order",
+        reason: `auto_region_order entry '${String(entry)}' must name an existing region key`,
+      };
+    }
+    if (order.includes(id)) {
+      return { ok: false, code: "invalid_auto_region_order", reason: `auto_region_order lists '${id}' twice` };
+    }
+    order.push(id);
+  }
+  if (defaultRegion === "auto" && regionIds.length > 1 && order.length === 0) {
+    return {
+      ok: false,
+      code: "auto_region_order_required",
+      reason: 'default_region "auto" with more than one region requires a non-empty auto_region_order',
+    };
+  }
+  return { ok: true, defaultRegion, autoRegionOrder: order, regionIds };
+}
+
+/**
+ * Resolves the startup region: the user's persisted choice when it still names a catalog region,
+ * otherwise the explicit `default_region`, otherwise (for `"auto"`) the first `auto_region_order`
+ * entry or the only region. Mirrors Rust `DesktopRuntimeState` boot selection.
+ */
+export function resolveCatalogStartupRegion(catalog, persistedRegionId = null) {
+  const verdict = validateCatalogRegionDefaults(catalog);
+  if (!verdict.ok) return verdict;
+  const persisted = typeof persistedRegionId === "string" ? persistedRegionId.trim() : "";
+  if (persisted && verdict.regionIds.includes(persisted)) {
+    return { ok: true, regionId: persisted, source: "persisted_choice" };
+  }
+  if (verdict.defaultRegion !== "auto") {
+    return { ok: true, regionId: verdict.defaultRegion, source: "default_region" };
+  }
+  if (verdict.autoRegionOrder.length > 0) {
+    return { ok: true, regionId: verdict.autoRegionOrder[0], source: "auto_region_order" };
+  }
+  return { ok: true, regionId: verdict.regionIds[0], source: "single_region" };
 }
 
 export function normalizeProhibitedToken(input) {
@@ -224,7 +502,8 @@ export function containsProhibitedMarker(input) {
 /**
  * Validates an endpoint URL under HTTPS/WSS + explicit multi-region domain suffix allowlist +
  * port/credential/IP/double-dot rejection + unconditional legacy-domain isolation rules matching
- * Rust `endpoint_guard.rs`. Fails closed unless a configured suffix matches the target host, or
+ * Rust `endpoint_guard.rs`. Fails closed unless a configured suffix matches the target host, an
+ * `updater_manifest` URL lies inside a configured catalog `updater_release_origins` entry, or
  * explicit `allowDevLoopback: true` matches loopback `localhost` / loopback IPv4 on non-updater kinds.
  */
 export function validateDesktopEndpoint(
@@ -234,11 +513,14 @@ export function validateDesktopEndpoint(
     allowedSuffixes = DEFAULT_ALLOWED_DOMAIN_SUFFIXES,
     extraAllowedSuffixes = [],
     allowDevLoopback = false,
+    updaterReleaseOrigins = [],
   } = {},
 ) {
   if (!Array.isArray(allowedSuffixes) || !Array.isArray(extraAllowedSuffixes)) {
     return { ok: false, code: "invalid_allowed_suffix", reason: "Allowed domain suffixes must be arrays" };
   }
+  const releaseOrigins = parseUpdaterReleaseOrigins(updaterReleaseOrigins);
+  if (!releaseOrigins.ok) return releaseOrigins;
   const configuredSuffixes = [];
   for (const rawSuffix of [...allowedSuffixes, ...extraAllowedSuffixes]) {
     if (typeof rawSuffix !== "string") {
@@ -249,7 +531,7 @@ export function validateDesktopEndpoint(
       return {
         ok: false,
         code: "token_plan_key_forbidden",
-        reason: "restricted personal token-plan keys are strictly forbidden",
+        reason: "Restricted personal token-plan keys are strictly forbidden",
       };
     }
     if (!trimmed || trimmed.startsWith(".") || trimmed.endsWith("..")) {
@@ -280,7 +562,7 @@ export function validateDesktopEndpoint(
     return {
       ok: false,
       code: "token_plan_key_forbidden",
-      reason: "restricted personal token-plan keys are strictly forbidden",
+      reason: "Restricted personal token-plan keys are strictly forbidden",
     };
   }
   const schemeSplit = rawUrlText.indexOf("://");
@@ -372,6 +654,13 @@ export function validateDesktopEndpoint(
   }
 
   if (!configuredSuffixes.some((suffix) => matchesSuffix(host, suffix))) {
+    const releaseOrigin =
+      kind === "updater_manifest"
+        ? releaseOrigins.origins.find((origin) => isWithinUpdaterReleaseOrigin(rawUrlText, origin))
+        : undefined;
+    if (releaseOrigin) {
+      return { ok: true, host, normalizedUrl: parsed.toString(), releaseOrigin: releaseOrigin.value };
+    }
     return { ok: false, code: "host_not_allowlisted", reason: `Host ${host} is outside configured suffixes` };
   }
 
@@ -577,10 +866,11 @@ export function validateOfflinePackManifest(
 }
 
 /**
- * Evaluates an ApprovalCard decision on the shell side before invoking Rust `submit_approval_decision`.
- * Rejects clock rollback (`nowMs < request.created_at_epoch_ms`), expiry, nonce mismatch, and replay.
+ * Evaluates an ApprovalCard decision on the shell side before invoking Rust `submit_approval_decision`: a complete pending
+ * request, its own nonce and a known decision. Expiry is not judged here (approval-gate-monotonic, DR-230): the Rust gate
+ * measures it on its monotonic clock and refuses an expired request; the card's epoch fields are display only.
  */
-export function evaluateApprovalCardAction(request, { nonce, decision, nowMs }) {
+export function evaluateApprovalCardAction(request, { nonce, decision }) {
   if (!request || typeof request !== "object") {
     return { ok: false, code: "missing_request" };
   }
@@ -589,12 +879,6 @@ export function evaluateApprovalCardAction(request, { nonce, decision, nowMs }) 
   }
   if (request.status !== "pending") {
     return { ok: false, code: "already_resolved", status: request.status };
-  }
-  if (nowMs < request.created_at_epoch_ms) {
-    return { ok: false, code: "clock_rollback" };
-  }
-  if (nowMs > request.expires_at_epoch_ms) {
-    return { ok: false, code: "expired", nextStatus: "expired" };
   }
   if (request.nonce !== nonce) {
     return { ok: false, code: "nonce_mismatch" };
@@ -642,13 +926,22 @@ export function canToggleOfflineEngine(engineState) {
 }
 
 /**
- * Mirrors Rust `local_channel_bridge::contains_disallowed_control_or_line_sep`,
- * Go `containsDisallowedControlOrLineSep`, and Python `contains_disallowed_control_or_line_sep`.
+ * The code point ranges refused in single-line text relayed by a channel (C0, DEL and C1 including NEL, and the line and
+ * paragraph separators), equal to the platform's generated single-line text guard and to Rust
+ * `local_channel_bridge::DISALLOWED_TEXT_CODE_POINT_RANGES`. The desktop app is built on its own, so it keeps this copy; a
+ * parity spec in the platform repository holds both tables equal to the generated ranges.
  */
+export const DISALLOWED_TEXT_CODE_POINT_RANGES = Object.freeze([
+  Object.freeze([0x0000, 0x001f]),
+  Object.freeze([0x007f, 0x009f]),
+  Object.freeze([0x2028, 0x2029]),
+]);
+
+/** Reports whether `text` holds a code point of DISALLOWED_TEXT_CODE_POINT_RANGES. */
 export function containsDisallowedControlOrLineSep(text) {
   for (const ch of String(text ?? "")) {
     const code = ch.codePointAt(0);
-    if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+    if (DISALLOWED_TEXT_CODE_POINT_RANGES.some(([lo, hi]) => code >= lo && code <= hi)) {
       return true;
     }
   }
@@ -740,7 +1033,7 @@ export function canonicalDesktopBridgeOutboundPayload({
     return { ok: false, code: "invalid_recipient", reason: "recipient_handle must be 1..256 UTF-8 bytes" };
   }
   if (containsForbiddenTokenPlanKey(recipient)) {
-    return { ok: false, code: "token_plan_key_forbidden", reason: "restricted personal token-plan keys are strictly forbidden" };
+    return { ok: false, code: "token_plan_key_forbidden", reason: "Restricted personal token-plan keys are strictly forbidden" };
   }
   const preview = sanitizeOutboundPreview(body_preview);
   if (!preview) {
@@ -763,39 +1056,75 @@ export function canonicalDesktopBridgeOutboundPayload({
   };
 }
 
+const STRICT_BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/u;
+
+// Unicode Bidi overrides/isolates/directional marks + invisible spoofers + non-whitespace C0/C1 controls
+// matching Rust `approval_gate::is_bidi_or_invisible_spoof` & `notifications.rs`.
+// eslint-disable-next-line no-control-regex
+const APPROVAL_BIDI_AND_INVISIBLE_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu;
+// eslint-disable-next-line no-control-regex
+const APPROVAL_DISALLOWED_CONTROL_MULTILINE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/gu;
+// eslint-disable-next-line no-control-regex
+const APPROVAL_DISALLOWED_CONTROL_SINGLE_LINE_RE = /[\u0000-\u001F\u007F-\u009F]/gu;
+
 /**
- * Pure-JS strict Base64 decoder (works identically in both Node.js and WebView runtimes).
+ * Defense-in-depth UI sanitizer stripping Unicode Bidi overrides/isolates/marks and non-whitespace
+ * control characters before rendering untrusted approval card text inside `<bdi>` elements.
  */
-function decodeBase64StrictBytes(input) {
-  if (typeof input !== "string" || !input || input.length % 4 !== 0) return null;
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  const out = [];
-  for (let i = 0; i < input.length; i += 4) {
-    const isLast = i + 4 === input.length;
-    const c0 = alphabet.indexOf(input[i]);
-    const c1 = alphabet.indexOf(input[i + 1]);
-    const pad2 = input[i + 2] === "=";
-    const pad3 = input[i + 3] === "=";
-    if (c0 < 0 || c1 < 0) return null;
-    if ((pad2 || pad3) && !isLast) return null;
-    if (pad2 && !pad3) return null;
-    out.push((c0 << 2) | (c1 >> 4));
-    if (!pad2) {
-      const c2 = alphabet.indexOf(input[i + 2]);
-      if (c2 < 0) return null;
-      out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
-      if (!pad3) {
-        const c3 = alphabet.indexOf(input[i + 3]);
-        if (c3 < 0) return null;
-        out.push(((c2 & 0x03) << 6) | c3);
-      } else if ((c2 & 0x03) !== 0) {
-        return null;
-      }
-    } else if ((c1 & 0x0f) !== 0) {
+export function sanitizeApprovalCardText(raw, options = {}) {
+  const singleLine = options?.singleLine === true;
+  let text = String(raw ?? "").replace(/\r\n?/gu, "\n").replace(/[\u0085\u2028\u2029]/gu, "\n");
+  text = text.replace(APPROVAL_BIDI_AND_INVISIBLE_RE, "");
+  if (singleLine) {
+    text = text.replace(/[\n\t]/gu, " ").replace(APPROVAL_DISALLOWED_CONTROL_SINGLE_LINE_RE, "");
+    return text.trim();
+  }
+  return text.replace(APPROVAL_DISALLOWED_CONTROL_MULTILINE_RE, "");
+}
+
+/**
+ * Strict RFC 4648 Base64 decoder built on standard Web/Node platform APIs
+ * (`Uint8Array.fromBase64` when present, falling back to `atob`/`btoa` canonical round-trip).
+ * Rejects whitespace, invalid padding, non-standard alphabets, and non-zero trailing padding bits.
+ */
+export function decodeBase64StrictBytes(input) {
+  if (typeof input !== "string" || !STRICT_BASE64_PATTERN.test(input)) {
+    return null;
+  }
+  if (typeof Uint8Array.fromBase64 === "function") {
+    try {
+      return Uint8Array.fromBase64(input, {
+        alphabet: "base64",
+        lastChunkHandling: "strict",
+      });
+    } catch {
       return null;
     }
   }
-  return Uint8Array.from(out);
+  if (typeof globalThis.atob === "function" && typeof globalThis.btoa === "function") {
+    try {
+      const binary = globalThis.atob(input);
+      if (globalThis.btoa(binary) !== input) {
+        return null;
+      }
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return bytes;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis.Buffer === "function") {
+    const buf = globalThis.Buffer.from(input, "base64");
+    if (buf.toString("base64") !== input) {
+      return null;
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return null;
 }
 
 export function isValidSemver2(raw) {
@@ -943,7 +1272,20 @@ export function validateMinisignSignatureStructure(rawSignature) {
   if (!globalSigBytes || globalSigBytes.length !== 64) {
     return { ok: false, code: "invalid_minisign_signature", reason: "Line 4 global signature must decode to 64 bytes" };
   }
-  return { ok: true, signature: compact };
+  const trustedComment = lines[2].slice("trusted comment:".length).trim();
+  return { ok: true, signature: compact, trustedComment, signedVersion: signedVersionOfTrustedComment(trustedComment) };
+}
+
+/**
+ * The `version:` field of a minisign trusted comment (tab-separated `key:value` pairs, the format
+ * Tauri CLI >= 2.12.0 writes), read the way the stock updater reads it; `null` when absent.
+ * Mirrors Rust `ParsedMinisignSignature::signed_version`.
+ */
+export function signedVersionOfTrustedComment(trustedComment) {
+  for (const field of String(trustedComment ?? "").split("\t")) {
+    if (field.startsWith("version:")) return field.slice("version:".length);
+  }
+  return null;
 }
 
 function acceptsUpdaterAssetExtension(platform, filename) {
@@ -973,41 +1315,18 @@ function acceptsCompanionInstallerExtension(platform, filename) {
   return false;
 }
 
-function isOfficialGithubAssetUrl(rawUrl) {
-  const trimmed = String(rawUrl ?? "").trim();
-  // eslint-disable-next-line no-control-regex
-  if (!trimmed || trimmed.includes("..") || trimmed.includes("%") || trimmed.includes("\\") || trimmed.includes("?") || trimmed.includes("#") || /[\x00-\x1f\x7f]/u.test(trimmed)) {
-    return false;
-  }
-  if (!trimmed.startsWith("https://")) return false;
-  const authority = trimmed.slice("https://".length).split("/", 1)[0] ?? "";
-  if (!authority || authority.includes(":") || authority.includes("@")) return false;
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "https:" || normalizeFqdnHost(parsed.hostname) !== "github.com") return false;
-  const prefix = "/OneSay-AI/onesay-desktop/releases/download/";
-  if (!parsed.pathname.startsWith(prefix)) return false;
-  const parts = parsed.pathname.slice(prefix.length).split("/");
-  return (
-    parts.length === 2 &&
-    SAFE_RELEASE_SEGMENT_PATTERN.test(parts[0]) &&
-    SAFE_RELEASE_SEGMENT_PATTERN.test(parts[1]) &&
-    !parts[0].includes("..") &&
-    !parts[1].includes("..")
-  );
-}
-
 /**
  * Validates a 4-platform Tauri v2 `latest.json` updater manifest against SemVer 2.0,
- * ISO-8601 UTC `pub_date`, HTTPS + allowlist URL rules, and minisign signature structure.
+ * ISO-8601 UTC `pub_date`, HTTPS + allowlist URL rules (domain suffixes or catalog
+ * `updater_release_origins`), and minisign signature structure.
  */
 export function validateUpdaterManifest(
   manifest,
-  { allowedSuffixes = DEFAULT_ALLOWED_DOMAIN_SUFFIXES, extraAllowedSuffixes = [] } = {},
+  {
+    allowedSuffixes = DEFAULT_ALLOWED_DOMAIN_SUFFIXES,
+    extraAllowedSuffixes = [],
+    updaterReleaseOrigins = [],
+  } = {},
 ) {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     return { ok: false, code: "invalid_manifest", reason: "Updater manifest must be a JSON object" };
@@ -1034,7 +1353,6 @@ export function validateUpdaterManifest(
       return { ok: false, code: "unexpected_platform", reason: `Unsupported updater platform: ${key}` };
     }
   }
-  const combinedSuffixes = [...allowedSuffixes, ...extraAllowedSuffixes];
   const validatedPlatforms = {};
   for (const platform of REQUIRED_UPDATER_PLATFORMS) {
     const entry = manifest.platforms[platform];
@@ -1043,14 +1361,25 @@ export function validateUpdaterManifest(
     }
     const sigCheck = validateMinisignSignatureStructure(entry.signature);
     if (!sigCheck.ok) return sigCheck;
+    // As the stock updater with `requireSignedVersion`: the signature must be signed for exactly
+    // the announced version (a missing signed version is refused too).
+    if (sigCheck.signedVersion === null || sigCheck.signedVersion.replace(/^v+/u, "") !== manifest.version) {
+      return {
+        ok: false,
+        code: "signed_version_mismatch",
+        reason:
+          `Platform '${platform}' signature is signed for version ${JSON.stringify(sigCheck.signedVersion)} ` +
+          `but the manifest announces '${manifest.version}'; sign with Tauri CLI >= 2.12.0 (it records the app version)`,
+      };
+    }
 
     const rawUrl = String(entry.url ?? "").trim();
-    const isOfficialGh = combinedSuffixes.length > 0 && isOfficialGithubAssetUrl(rawUrl);
     const urlCheck = validateDesktopEndpoint(rawUrl, {
       kind: "updater_manifest",
       allowedSuffixes,
-      extraAllowedSuffixes: isOfficialGh ? [...extraAllowedSuffixes, "github.com"] : extraAllowedSuffixes,
+      extraAllowedSuffixes,
       allowDevLoopback: false,
+      updaterReleaseOrigins,
     });
     if (!urlCheck.ok) return urlCheck;
 
@@ -1090,7 +1419,11 @@ export function validateUpdaterManifest(
  */
 export function buildDeterministicUpdaterManifest(
   { version, notes, pub_date, release_base_url, artifacts } = {},
-  { allowedSuffixes = DEFAULT_ALLOWED_DOMAIN_SUFFIXES, extraAllowedSuffixes = [] } = {},
+  {
+    allowedSuffixes = DEFAULT_ALLOWED_DOMAIN_SUFFIXES,
+    extraAllowedSuffixes = [],
+    updaterReleaseOrigins = [],
+  } = {},
 ) {
   if (!isValidSemver2(version)) {
     return { ok: false, code: "invalid_semver", reason: `Invalid SemVer 2.0 version: ${version}` };
@@ -1149,7 +1482,7 @@ export function buildDeterministicUpdaterManifest(
     pub_date: String(pub_date ?? "").trim(),
     platforms: orderedPlatforms,
   };
-  return validateUpdaterManifest(candidate, { allowedSuffixes, extraAllowedSuffixes });
+  return validateUpdaterManifest(candidate, { allowedSuffixes, extraAllowedSuffixes, updaterReleaseOrigins });
 }
 
 /**

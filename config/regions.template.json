@@ -1,12 +1,19 @@
 {
-  "$comment": "Multi-region endpoint catalog template for OneSay Desktop. Populate production regional profiles and allowed domain suffixes in config/regions.production.json (or via ONESAY_DESKTOP_REGIONS_CONFIG) before release packaging; RFC 2606 .invalid hosts are non-routable placeholders.",
+  "$comment": "Multi-region endpoint catalog template for OneSay Desktop. Populate production regional profiles and allowed domain suffixes in config/regions.production.json (or via ONESAY_DESKTOP_REGIONS_CONFIG) before release packaging; RFC 2606 .invalid hosts are non-routable placeholders. default_region \"auto\" opens the first auto_region_order entry until the user picks a region; updater_release_origins lists release channels that may serve flat latest.json manifests and updater artifacts.",
   "schema_version": 1,
   "default_region": "auto",
+  "auto_region_order": [
+    "primary",
+    "cell2"
+  ],
   "allowed_domain_suffixes": [
     "primary.example.invalid",
     "cell2.example.invalid"
   ],
   "additional_icp_domain_suffixes": [],
+  "updater_release_origins": [
+    "https://github.com/OneSay-AI/onesay-desktop/releases"
+  ],
   "regions": {
     "primary": {
       "region_id": "primary",

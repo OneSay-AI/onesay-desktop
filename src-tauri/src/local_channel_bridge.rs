@@ -11,10 +11,10 @@ use thiserror::Error;
 /// Version identifier of the mandatory third-party platform risk disclaimer.
 pub const CURRENT_DISCLAIMER_VERSION: &str = "2026-12-06-v1";
 
-/// Maximum UTF-8 byte length for auto-derived outbound message previews (matches Go/Python 18-channel dispatchers).
+/// Maximum UTF-8 byte length for auto-derived outbound message previews (matches the Go 18-channel dispatcher).
 pub const DEFAULT_OUTBOUND_PREVIEW_BYTES: usize = 240;
 
-/// Maximum UTF-8 byte length for outbound recipient handles (matches Go/Python 18-channel dispatchers).
+/// Maximum UTF-8 byte length for outbound recipient handles (matches the Go 18-channel dispatcher).
 pub const MAX_RECIPIENT_HANDLE_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -36,7 +36,7 @@ impl LocalBridgeChannel {
         }
     }
 
-    /// Canonical 18-channel slow-plane `ChannelKind` string (matches Go `channels_18.go` and Python `registry.py`).
+    /// Canonical 18-channel slow-plane `ChannelKind` string (matches Go `channels_18.go` and the generated catalog).
     pub fn slowplane_channel_kind(self) -> &'static str {
         match self {
             LocalBridgeChannel::PersonalWeChat => "wechat_personal",
@@ -156,7 +156,7 @@ pub struct OutboundMessageRequest {
 
 impl OutboundMessageRequest {
     /// Constructs a canonical outbound bridge request directly from the full UTF-8 body bytes,
-    /// matching Go `BuildDesktopBridgeOutboundEnvelope` and Python `build_desktop_bridge_outbound_envelope`.
+    /// matching Go `BuildDesktopBridgeOutboundEnvelope`.
     pub fn from_full_body(
         channel: LocalBridgeChannel,
         recipient_handle: impl Into<String>,
@@ -166,8 +166,8 @@ impl OutboundMessageRequest {
         if full_body.is_empty() {
             return Err(BridgeError::InvalidMessageRequest);
         }
-        let body_preview =
-            derive_outbound_preview(explicit_preview, full_body).ok_or(BridgeError::InvalidMessageRequest)?;
+        let body_preview = derive_outbound_preview(explicit_preview, full_body)
+            .ok_or(BridgeError::InvalidMessageRequest)?;
         let req = Self {
             channel,
             recipient_handle: recipient_handle.into(),
@@ -186,6 +186,42 @@ pub struct OutboundMessageReceipt {
     pub body_sha256: String,
     pub approval_request_id: String,
     pub transport_mode: BridgeTransportMode,
+}
+
+/// Inbound message observed by a local desktop bridge before forwarding to Control API (DR-211).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundBridgeMessage {
+    pub channel: LocalBridgeChannel,
+    pub sender_handle: String,
+    pub text: String,
+    /// Mirrors upstream iMessage `is_from_me == 1` (`imessage/platform.py:143`) and local client
+    /// outgoing-echo markers for WeChat / QQ.
+    #[serde(default)]
+    pub is_from_me: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_message_id: Option<String>,
+}
+
+/// Reason a local desktop bridge drops an inbound event before forwarding (DR-211 anti-loop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundDropReason {
+    ChannelNotOperational,
+    IsFromMe,
+    OwnAccountMessage,
+    BotPrefixEcho,
+    EmptySender,
+    EmptyText,
+}
+
+/// Result of evaluating whether a desktop bridge should forward an observed inbound message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum InboundBridgeFilterDecision {
+    Forward,
+    Drop { reason: InboundDropReason },
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -208,7 +244,7 @@ pub enum BridgeError {
     },
     #[error("outbound message requires non-empty recipient_handle (<= 256 bytes, no control/line-separator chars), sanitized body_preview, and valid 64-char hex body_sha256")]
     InvalidMessageRequest,
-    #[error("restricted personal token-plan keys are strictly forbidden")]
+    #[error("Restricted personal token-plan keys are strictly forbidden")]
     TokenPlanKeyForbidden,
     #[error("single-use user approval required before sending personal bridge message: {0}")]
     ApprovalRequired(#[from] ApprovalError),
@@ -218,6 +254,12 @@ pub enum BridgeError {
 pub struct LocalChannelBridgeManager {
     host_platform: HostPlatform,
     channels: BTreeMap<LocalBridgeChannel, BridgeChannelRecord>,
+    /// Logged-in local account handle per bridge channel used to drop self-sent messages (DR-211).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    own_account_handles: BTreeMap<LocalBridgeChannel, String>,
+    /// Optional bot reply prefix dropped on inbound echo (upstream `imessage/platform.py:145`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bot_prefixes: BTreeMap<LocalBridgeChannel, String>,
 }
 
 impl Default for LocalChannelBridgeManager {
@@ -246,6 +288,8 @@ impl LocalChannelBridgeManager {
         Self {
             host_platform,
             channels,
+            own_account_handles: BTreeMap::new(),
+            bot_prefixes: BTreeMap::new(),
         }
     }
 
@@ -310,9 +354,10 @@ impl LocalChannelBridgeManager {
         }
         let principal_id = principal_id.to_string();
 
+        // The acceptance time is display evidence from the host's wall clock: it must be present, but any value is accepted (0 is
+        // a clock that reads before 1970), so no wall-clock reading refuses (approval-gate-monotonic r1b, DR-230).
         let accepted_at = acceptance
             .accepted_at_epoch_ms
-            .filter(|&ts| ts > 0)
             .ok_or(BridgeError::IncompleteDisclaimerEvidence)?;
 
         let record = self
@@ -373,10 +418,135 @@ impl LocalChannelBridgeManager {
             .expect("all local bridge channels are initialized");
         if revoke_disclaimer {
             clear_disclaimer_fields(record, BridgeChannelState::Revoked);
+            self.own_account_handles.remove(&channel);
+            self.bot_prefixes.remove(&channel);
         } else {
             record.state = BridgeChannelState::Disabled;
         }
         record
+    }
+
+    /// Configures (or clears when `None`) the bridge's own logged-in account handle for anti-loop
+    /// self-message filtering (DR-211).
+    pub fn set_own_account_handle(
+        &mut self,
+        channel: LocalBridgeChannel,
+        own_handle: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        match own_handle {
+            None => {
+                self.own_account_handles.remove(&channel);
+                Ok(())
+            }
+            Some(raw) => {
+                if contains_disallowed_control_or_line_sep(raw) {
+                    return Err(BridgeError::InvalidMessageRequest);
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_RECIPIENT_HANDLE_BYTES {
+                    return Err(BridgeError::InvalidMessageRequest);
+                }
+                if contains_forbidden_token_plan_key(trimmed) {
+                    return Err(BridgeError::TokenPlanKeyForbidden);
+                }
+                self.own_account_handles
+                    .insert(channel, trimmed.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn own_account_handle(&self, channel: LocalBridgeChannel) -> Option<&str> {
+        self.own_account_handles.get(&channel).map(String::as_str)
+    }
+
+    /// Configures (or clears when `None`) an outbound reply prefix dropped on inbound echo,
+    /// mirroring upstream `imessage/platform.py:145`.
+    pub fn set_bot_prefix(
+        &mut self,
+        channel: LocalBridgeChannel,
+        prefix: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        match prefix {
+            None => {
+                self.bot_prefixes.remove(&channel);
+                Ok(())
+            }
+            Some(raw) => {
+                if contains_disallowed_control_or_line_sep(raw) {
+                    return Err(BridgeError::InvalidMessageRequest);
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    self.bot_prefixes.remove(&channel);
+                    return Ok(());
+                }
+                self.bot_prefixes.insert(channel, trimmed.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    pub fn bot_prefix(&self, channel: LocalBridgeChannel) -> Option<&str> {
+        self.bot_prefixes.get(&channel).map(String::as_str)
+    }
+
+    /// Evaluates whether an inbound personal-channel message should be forwarded or dropped
+    /// before leaving the local bridge (DR-211; mirrors upstream `imessage/platform.py:143-149`
+    /// `is_from_me`, empty text/sender, `bot_prefix`, and WeChat/QQ/iMessage own-account drop).
+    pub fn evaluate_inbound_message(
+        &self,
+        msg: &InboundBridgeMessage,
+    ) -> InboundBridgeFilterDecision {
+        if self.ensure_channel_operational(msg.channel).is_err() {
+            return InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::ChannelNotOperational,
+            };
+        }
+        if msg.is_from_me {
+            return InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::IsFromMe,
+            };
+        }
+        if contains_disallowed_control_or_line_sep(&msg.sender_handle) {
+            return InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::EmptySender,
+            };
+        }
+        let sender = msg.sender_handle.trim();
+        if sender.is_empty() {
+            return InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::EmptySender,
+            };
+        }
+        let text = msg.text.trim();
+        if text.is_empty() {
+            return InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::EmptyText,
+            };
+        }
+        if let Some(own) = self.own_account_handle(msg.channel) {
+            let is_own = match msg.channel {
+                // Apple IDs / phone handles on iMessage compare case-insensitively.
+                LocalBridgeChannel::PersonalIMessage => sender.eq_ignore_ascii_case(own),
+                LocalBridgeChannel::PersonalWeChat | LocalBridgeChannel::PersonalQq => {
+                    sender == own
+                }
+            };
+            if is_own {
+                return InboundBridgeFilterDecision::Drop {
+                    reason: InboundDropReason::OwnAccountMessage,
+                };
+            }
+        }
+        if let Some(prefix) = self.bot_prefix(msg.channel) {
+            if msg.text.starts_with(prefix) || text.starts_with(prefix) {
+                return InboundBridgeFilterDecision::Drop {
+                    reason: InboundDropReason::BotPrefixEcho,
+                };
+            }
+        }
+        InboundBridgeFilterDecision::Forward
     }
 
     /// Creates a mandatory single-use ApprovalCard request bound to the full message `body_sha256`
@@ -416,7 +586,6 @@ impl LocalChannelBridgeManager {
         gate: &mut ApprovalGate,
         req: &OutboundMessageRequest,
         grant: &ApprovalGrant,
-        now_ms: u64,
     ) -> Result<OutboundMessageReceipt, BridgeError> {
         let record = self.ensure_channel_operational(req.channel)?;
         validate_outbound_message(req)?;
@@ -431,7 +600,6 @@ impl LocalChannelBridgeManager {
             grant,
             HighRiskActionKind::PersonalChannelSendMessage,
             &expected_digest,
-            now_ms,
         )?;
 
         Ok(OutboundMessageReceipt {
@@ -480,22 +648,24 @@ fn clear_disclaimer_fields(record: &mut BridgeChannelRecord, state: BridgeChanne
     record.accepted_by_principal_id = None;
 }
 
-/// Reports whether `s` contains C0/C1/DEL control characters or Unicode line/paragraph
-/// separators (`U+2028` / `U+2029`), matching Go `containsDisallowedControlOrLineSep` and
-/// Python `contains_disallowed_control_or_line_sep`.
+/// The code point ranges refused in single-line text relayed by a channel (C0, DEL and C1 including NEL, and the line and
+/// paragraph separators), equal to the platform's generated single-line text guard and to the UI's
+/// `DISALLOWED_TEXT_CODE_POINT_RANGES` (`ui/contracts.mjs`). The desktop app is built on its own, so it keeps this copy; a parity
+/// spec in the platform repository holds both tables equal to the generated ranges.
+pub const DISALLOWED_TEXT_CODE_POINT_RANGES: [(u32, u32); 3] =
+    [(0x0000, 0x001F), (0x007F, 0x009F), (0x2028, 0x2029)];
+
+/// Reports whether `s` holds a code point of `DISALLOWED_TEXT_CODE_POINT_RANGES`.
 pub fn contains_disallowed_control_or_line_sep(s: &str) -> bool {
     s.chars().any(|c| {
         let code = c as u32;
-        code < 0x20
-            || code == 0x7F
-            || (0x80..=0x9F).contains(&code)
-            || c == '\u{2028}'
-            || c == '\u{2029}'
+        DISALLOWED_TEXT_CODE_POINT_RANGES
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&code))
     })
 }
 
-/// Normalizes an outbound message preview identically to Go `sanitizeOutboundPreview` and
-/// Python `sanitize_outbound_preview`: replaces `\r`, `\n`, `\t`, `U+2028`, and `U+2029` with
+/// Normalizes an outbound message preview identically to Go `sanitizeOutboundPreview`: replaces `\r`, `\n`, `\t`, `U+2028`, and `U+2029` with
 /// ASCII space (`0x20`), strips remaining C0/DEL/C1 control characters, and trims whitespace.
 pub fn sanitize_outbound_preview(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -513,7 +683,7 @@ pub fn sanitize_outbound_preview(raw: &str) -> String {
 }
 
 /// Truncates a UTF-8 string to at most `max_bytes` on valid scalar boundaries with a `...` suffix,
-/// matching Go `TruncateUTF8Bytes` and Python `truncate_utf8_bytes` byte-for-byte.
+/// matching Go `TruncateUTF8Bytes` byte-for-byte.
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if max_bytes == 0 || s.is_empty() {
         return String::new();
@@ -548,8 +718,7 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
-/// Derives a sanitized, UTF-8-bounded outbound preview matching Go `deriveOutboundPreview` and
-/// Python `_derive_outbound_preview`.
+/// Derives a sanitized, UTF-8-bounded outbound preview matching Go `deriveOutboundPreview`.
 pub fn derive_outbound_preview(explicit: Option<&str>, full_body: &[u8]) -> Option<String> {
     let mut candidate = explicit.map(sanitize_outbound_preview).unwrap_or_default();
     if candidate.is_empty() {
@@ -559,7 +728,10 @@ pub fn derive_outbound_preview(explicit: Option<&str>, full_body: &[u8]) -> Opti
     if candidate.is_empty() {
         return None;
     }
-    Some(truncate_utf8_bytes(&candidate, DEFAULT_OUTBOUND_PREVIEW_BYTES))
+    Some(truncate_utf8_bytes(
+        &candidate,
+        DEFAULT_OUTBOUND_PREVIEW_BYTES,
+    ))
 }
 
 fn validate_outbound_message(req: &OutboundMessageRequest) -> Result<(), BridgeError> {
@@ -590,8 +762,7 @@ struct CanonicalOutboundPayload<'a> {
 }
 
 /// Serializes the canonical OneSay Desktop ApprovalCard outbound JSON payload, byte-identical to Go
-/// `BuildDesktopBridgeOutboundEnvelope` (`SetEscapeHTML(false)`) and Python
-/// `build_desktop_bridge_outbound_envelope` (`ensure_ascii=False, separators=(",", ":")`).
+/// `BuildDesktopBridgeOutboundEnvelope` (`SetEscapeHTML(false)`).
 pub fn canonical_outbound_payload(req: &OutboundMessageRequest) -> String {
     let sanitized_preview = sanitize_outbound_preview(&req.body_preview);
     serde_json::to_string(&CanonicalOutboundPayload {
@@ -609,16 +780,16 @@ mod tests {
     use crate::approval_gate::ApprovalDecision;
 
     #[test]
-    fn downgrading_to_disclaimer_required_clears_stale_metadata_and_rejects_zero_timestamp() {
+    fn downgrading_to_disclaimer_required_clears_stale_metadata_and_needs_a_recorded_time() {
         let mut manager = LocalChannelBridgeManager::new(HostPlatform::Windows);
 
-        // Zero timestamp is rejected.
+        // A missing acceptance time is incomplete evidence.
         assert_eq!(
             manager.enable_channel(RiskDisclaimerAcceptance {
                 channel: LocalBridgeChannel::PersonalWeChat,
                 disclaimer_version: CURRENT_DISCLAIMER_VERSION.to_string(),
                 disclaimer_accepted: true,
-                accepted_at_epoch_ms: Some(0),
+                accepted_at_epoch_ms: None,
                 accepted_by_principal_id: Some("usr_demo".to_string()),
                 transport_mode: BridgeTransportMode::LocalHomeIp,
             }),
@@ -702,20 +873,20 @@ mod tests {
         tampered_msg.body_sha256 =
             compute_sha256_hex(b"Meeting summary attached: Wire transfer requested.");
         assert!(matches!(
-            mac_manager.commit_outbound_message(&mut gate, &tampered_msg, &grant, 2_600),
+            mac_manager.commit_outbound_message(&mut gate, &tampered_msg, &grant),
             Err(BridgeError::ApprovalRequired(
                 ApprovalError::ActionDigestMismatch
             ))
         ));
 
         let receipt = mac_manager
-            .commit_outbound_message(&mut gate, &msg, &grant, 2_600)
+            .commit_outbound_message(&mut gate, &msg, &grant)
             .expect("exact approved message commits");
         assert_eq!(receipt.body_sha256, msg.body_sha256);
     }
 
     #[test]
-    fn serde_wire_names_and_slowplane_aliases_match_go_and_python() {
+    fn serde_wire_names_and_slowplane_aliases_match_go() {
         let cases = [
             (
                 LocalBridgeChannel::PersonalWeChat,
@@ -765,8 +936,14 @@ mod tests {
             serde_json::to_string(&HostPlatform::Linux).unwrap(),
             "\"linux\""
         );
-        assert_eq!(LocalBridgeChannel::from_slowplane_channel_kind("feishu"), None);
-        assert_eq!(LocalBridgeChannel::from_bridge_alias("personal_we_chat"), None);
+        assert_eq!(
+            LocalBridgeChannel::from_slowplane_channel_kind("feishu"),
+            None
+        );
+        assert_eq!(
+            LocalBridgeChannel::from_bridge_alias("personal_we_chat"),
+            None
+        );
     }
 
     #[test]
@@ -799,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_outbound_payload_matches_go_and_python_byte_for_byte_with_special_chars_cjk_and_line_seps() {
+    fn canonical_outbound_payload_matches_go_byte_for_byte_with_special_chars_cjk_and_line_seps() {
         let raw_body = "R&D\u{2028}<Q4>\u{2029}\x07\u{5408}\u{89c4}\u{7248}\r\nOK".as_bytes();
         let digest = compute_sha256_hex(raw_body);
         let expected_preview = "R&D <Q4> \u{5408}\u{89c4}\u{7248}  OK";
@@ -868,7 +1045,7 @@ mod tests {
             .unwrap();
         // Committing with the pre-sanitized request yields the identical digest and succeeds.
         let receipt = manager
-            .commit_outbound_message(&mut gate, &req, &grant, 2_200)
+            .commit_outbound_message(&mut gate, &req, &grant)
             .unwrap();
         assert_eq!(receipt.body_sha256, digest);
     }
@@ -949,7 +1126,7 @@ mod tests {
             Err(BridgeError::InvalidMessageRequest)
         );
 
-        // restricted personal token-plan key in recipient_handle is rejected fail-closed.
+        // A restricted personal token-plan key in recipient_handle is rejected fail-closed.
         let token_req = OutboundMessageRequest {
             channel: LocalBridgeChannel::PersonalWeChat,
             recipient_handle: token_sample,
@@ -963,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn truncate_utf8_bytes_and_derive_outbound_preview_match_go_and_python() {
+    fn truncate_utf8_bytes_and_derive_outbound_preview_match_go() {
         let cjk = "\u{5408}\u{89c4}\u{7248}".repeat(35); // 315 bytes
         let truncated = truncate_utf8_bytes(&cjk, DEFAULT_OUTBOUND_PREVIEW_BYTES);
         assert!(truncated.len() <= DEFAULT_OUTBOUND_PREVIEW_BYTES);
@@ -976,10 +1153,171 @@ mod tests {
             Some("Fallback Text".to_string())
         );
         // U+FEFF (BOM / ZWNBSP) is not Unicode White_Space and stays preserved byte-for-byte
-        // across Rust, Go, Python, and JS ui/contracts.mjs.
+        // across Rust, Go, and JS ui/contracts.mjs.
         assert_eq!(
             sanitize_outbound_preview(" \u{3000}\u{00A0}\u{FEFF}ok\u{FEFF}\t "),
             "\u{FEFF}ok\u{FEFF}"
+        );
+    }
+
+    #[test]
+    fn dr211_desktop_bridge_drops_is_from_me_own_account_and_bot_prefix_echoes() {
+        let mut mac_manager = LocalChannelBridgeManager::new(HostPlatform::MacOs);
+        for channel in LocalBridgeChannel::all() {
+            mac_manager
+                .enable_channel(RiskDisclaimerAcceptance {
+                    channel,
+                    disclaimer_version: CURRENT_DISCLAIMER_VERSION.to_string(),
+                    disclaimer_accepted: true,
+                    accepted_at_epoch_ms: Some(1_000),
+                    accepted_by_principal_id: Some("usr_demo".to_string()),
+                    transport_mode: BridgeTransportMode::LocalHomeIp,
+                })
+                .expect("enable channel");
+            mac_manager.mark_connected(channel).expect("connect");
+        }
+        mac_manager
+            .set_own_account_handle(
+                LocalBridgeChannel::PersonalIMessage,
+                Some("Owner@Example.COM"),
+            )
+            .unwrap();
+        mac_manager
+            .set_bot_prefix(LocalBridgeChannel::PersonalIMessage, Some("[OneSay]"))
+            .unwrap();
+        mac_manager
+            .set_own_account_handle(LocalBridgeChannel::PersonalWeChat, Some("wxid_owner_01"))
+            .unwrap();
+        mac_manager
+            .set_own_account_handle(LocalBridgeChannel::PersonalQq, Some("qq_owner_99"))
+            .unwrap();
+
+        // 1. iMessage is_from_me=true dropped even if sender looks external (upstream imessage/platform.py:143).
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalIMessage,
+                sender_handle: "friend@example.com".to_string(),
+                text: "my outgoing message".to_string(),
+                is_from_me: true,
+                conversation_id: Some("chat_1".to_string()),
+                external_message_id: Some("row_1".to_string()),
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::IsFromMe
+            }
+        );
+
+        // 2. iMessage own-account match (case-insensitive) and bot_prefix echo dropped.
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalIMessage,
+                sender_handle: "owner@example.com".to_string(),
+                text: "echo".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::OwnAccountMessage
+            }
+        );
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalIMessage,
+                sender_handle: "friend@example.com".to_string(),
+                text: "[OneSay] automated reply".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::BotPrefixEcho
+            }
+        );
+
+        // 3. WeChat & QQ own-account messages dropped; external messages forwarded.
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalWeChat,
+                sender_handle: "wxid_owner_01".to_string(),
+                text: "my reply".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::OwnAccountMessage
+            }
+        );
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalQq,
+                sender_handle: "qq_owner_99".to_string(),
+                text: "my reply".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::OwnAccountMessage
+            }
+        );
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalWeChat,
+                sender_handle: "wxid_customer_42".to_string(),
+                text: "hello from customer".to_string(),
+                is_from_me: false,
+                conversation_id: Some("wx_chat_42".to_string()),
+                external_message_id: Some("wx_msg_42".to_string()),
+            }),
+            InboundBridgeFilterDecision::Forward
+        );
+
+        // 4. Empty text, control-char sender, and disabled/revoked channels fail closed.
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalWeChat,
+                sender_handle: "wxid_customer_42".to_string(),
+                text: "   ".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::EmptyText
+            }
+        );
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalWeChat,
+                sender_handle: "wxid_bad\n".to_string(),
+                text: "hi".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::EmptySender
+            }
+        );
+        mac_manager.disable_channel(LocalBridgeChannel::PersonalWeChat, true);
+        assert_eq!(
+            mac_manager.own_account_handle(LocalBridgeChannel::PersonalWeChat),
+            None
+        );
+        assert_eq!(
+            mac_manager.evaluate_inbound_message(&InboundBridgeMessage {
+                channel: LocalBridgeChannel::PersonalWeChat,
+                sender_handle: "wxid_customer_42".to_string(),
+                text: "hi".to_string(),
+                is_from_me: false,
+                conversation_id: None,
+                external_message_id: None,
+            }),
+            InboundBridgeFilterDecision::Drop {
+                reason: InboundDropReason::ChannelNotOperational
+            }
         );
     }
 }

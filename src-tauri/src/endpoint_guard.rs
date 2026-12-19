@@ -1,3 +1,6 @@
+// Derived from upstream source under the Apache License 2.0; see THIRD_PARTY_NOTICES in the public
+// export for the project, release and upstream files. Changed by OneSay (Apache-2.0 section 4(b)):
+// rewritten for OneSay Desktop; the upstream behaviour it follows is kept.
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use thiserror::Error;
@@ -106,12 +109,123 @@ pub enum EndpointGuardError {
     LocalHostForbidden { host: String },
     #[error("legacy domain '{host}' is permanently forbidden by isolation policy")]
     LegacyDomainForbidden { host: String },
-    #[error("restricted personal token-plan keys are strictly forbidden")]
+    #[error("Restricted personal token-plan keys are strictly forbidden")]
     TokenPlanKeyForbidden,
     #[error("host '{host}' is not within any configured allowed domain suffix")]
     HostNotAllowlisted { host: String },
     #[error("region_id must not be empty")]
     EmptyRegionId,
+    #[error("invalid updater release origin '{origin}': {reason}")]
+    InvalidUpdaterReleaseOrigin { origin: String, reason: String },
+}
+
+/// One `updater_release_origins` entry of the multi-region catalog: an `https://` DNS origin with
+/// an optional path scope (for example a release channel's download root). Updater manifest and
+/// updater artifact URLs are accepted inside it in addition to the allowlisted domain suffixes,
+/// so a release channel hosted outside the platform's own domains (such as a public release
+/// repository) is configuration, never a hard-coded exception.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdaterReleaseOrigin {
+    /// Normalized lowercase DNS host.
+    pub host: String,
+    /// Empty, or `/seg(/seg)*` without a trailing slash.
+    pub path_prefix: String,
+}
+
+/// Characters never allowed in an updater release origin or in a URL matched against one:
+/// ASCII controls, space, backslash, percent-encoding, query and fragment delimiters.
+fn has_release_origin_forbidden_chars(raw: &str) -> bool {
+    raw.bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'%' | b'?' | b'#'))
+        || raw.contains("..")
+}
+
+fn split_https_authority_and_path(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix("https://")?;
+    Some(match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    })
+}
+
+impl UpdaterReleaseOrigin {
+    /// Parses a catalog entry, mirroring `ui/contracts.mjs` `parseUpdaterReleaseOrigin` 1:1.
+    pub fn parse(raw: &str) -> Result<Self, EndpointGuardError> {
+        let invalid = |reason: &str| EndpointGuardError::InvalidUpdaterReleaseOrigin {
+            origin: raw.to_string(),
+            reason: reason.to_string(),
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("origin must not be empty"));
+        }
+        if contains_forbidden_token_plan_key(trimmed) {
+            return Err(EndpointGuardError::TokenPlanKeyForbidden);
+        }
+        if has_release_origin_forbidden_chars(trimmed) {
+            return Err(invalid(
+                "origin must not contain whitespace, control characters, backslashes, percent-encoding, query, fragment, or traversal",
+            ));
+        }
+        let (authority, path) = split_https_authority_and_path(trimmed)
+            .ok_or_else(|| invalid("origin must start with https://"))?;
+        if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+            return Err(invalid("origin must not carry userinfo or a port"));
+        }
+        let host = normalize_fqdn_host(authority)
+            .ok_or_else(|| invalid("origin host must be a DNS domain"))?;
+        if is_local_or_loopback_host(&host) {
+            return Err(EndpointGuardError::LocalHostForbidden { host });
+        }
+        if is_forbidden_legacy_domain(&host) {
+            return Err(EndpointGuardError::LegacyDomainForbidden { host });
+        }
+        let mut path_prefix = path.strip_suffix('/').unwrap_or(path).to_string();
+        if !path_prefix.is_empty()
+            && !path_prefix[1..]
+                .split('/')
+                .all(is_safe_release_path_segment)
+        {
+            return Err(invalid(
+                "origin path segments must be safe release segments",
+            ));
+        }
+        if path_prefix == "/" {
+            path_prefix.clear();
+        }
+        Ok(Self { host, path_prefix })
+    }
+
+    /// Canonical `https://host[/path]` form.
+    pub fn as_url_prefix(&self) -> String {
+        format!("https://{}{}", self.host, self.path_prefix)
+    }
+
+    /// Returns whether `raw_url` is a flat `https://` URL strictly inside this origin: same host,
+    /// path below the origin's path scope at a `/` boundary, at least one further path segment,
+    /// every remaining segment a safe release segment, and no userinfo, port, query, fragment,
+    /// percent-encoding, backslash, or traversal. Mirrors `ui/contracts.mjs`
+    /// `isWithinUpdaterReleaseOrigin` 1:1.
+    pub fn contains_url(&self, raw_url: &str) -> bool {
+        let trimmed = raw_url.trim();
+        if has_release_origin_forbidden_chars(trimmed) {
+            return false;
+        }
+        let Some((authority, path)) = split_https_authority_and_path(trimmed) else {
+            return false;
+        };
+        if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+            return false;
+        }
+        if normalize_fqdn_host(authority).as_deref() != Some(self.host.as_str()) {
+            return false;
+        }
+        let scope = format!("{}/", self.path_prefix);
+        let Some(remainder) = path.strip_prefix(scope.as_str()) else {
+            return false;
+        };
+        !remainder.is_empty() && remainder.split('/').all(is_safe_release_path_segment)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,14 +233,18 @@ pub struct EndpointGuardPolicy {
     allowed_suffixes: Vec<String>,
     #[serde(default)]
     allow_dev_loopback: bool,
+    #[serde(default)]
+    updater_release_origins: Vec<UpdaterReleaseOrigin>,
 }
 
 impl Default for EndpointGuardPolicy {
-    /// Fail-closed default policy with zero implicit domain suffixes and dev loopback disabled.
+    /// Fail-closed default policy with zero implicit domain suffixes, zero updater release
+    /// origins, and dev loopback disabled.
     fn default() -> Self {
         Self {
             allowed_suffixes: Vec::new(),
             allow_dev_loopback: false,
+            updater_release_origins: Vec::new(),
         }
     }
 }
@@ -159,7 +277,39 @@ impl EndpointGuardPolicy {
         Ok(Self {
             allowed_suffixes,
             allow_dev_loopback: false,
+            updater_release_origins: Vec::new(),
         })
+    }
+
+    /// Adds the catalog's `updater_release_origins` (validated fail-closed). Only updater manifest
+    /// and updater artifact URLs may use them; every other endpoint kind still needs an allowlisted
+    /// domain suffix.
+    pub fn with_updater_release_origins<I, S>(
+        mut self,
+        origins: I,
+    ) -> Result<Self, EndpointGuardError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in origins {
+            let origin = UpdaterReleaseOrigin::parse(raw.as_ref())?;
+            if !self.updater_release_origins.contains(&origin) {
+                self.updater_release_origins.push(origin);
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn updater_release_origins(&self) -> &[UpdaterReleaseOrigin] {
+        &self.updater_release_origins
+    }
+
+    /// Returns whether `raw_url` lies inside one of the configured updater release origins.
+    pub fn is_within_updater_release_origin(&self, raw_url: &str) -> bool {
+        self.updater_release_origins
+            .iter()
+            .any(|origin| origin.contains_url(raw_url))
     }
 
     /// Backwards-compatible alias for `from_allowed_suffixes` with zero implicit hardcoded default.
@@ -213,6 +363,7 @@ impl EndpointGuardPolicy {
         Ok(Self {
             allowed_suffixes: combined,
             allow_dev_loopback: self.allow_dev_loopback,
+            updater_release_origins: self.updater_release_origins.clone(),
         })
     }
 
@@ -295,10 +446,11 @@ impl EndpointGuardPolicy {
             });
         }
 
-        let host = normalize_fqdn_host(raw_domain).ok_or_else(|| EndpointGuardError::InvalidUrl {
-            raw: trimmed.to_string(),
-            reason: format!("malformed DNS host '{raw_domain}'"),
-        })?;
+        let host =
+            normalize_fqdn_host(raw_domain).ok_or_else(|| EndpointGuardError::InvalidUrl {
+                raw: trimmed.to_string(),
+                reason: format!("malformed DNS host '{raw_domain}'"),
+            })?;
 
         if is_forbidden_legacy_domain(&host) {
             return Err(EndpointGuardError::LegacyDomainForbidden { host });
@@ -316,8 +468,9 @@ impl EndpointGuardPolicy {
             {
                 return Err(EndpointGuardError::InvalidUrl {
                     raw: trimmed.to_string(),
-                    reason: "updater manifest URL must not contain query, fragment, or path traversal"
-                        .to_string(),
+                    reason:
+                        "updater manifest URL must not contain query, fragment, or path traversal"
+                            .to_string(),
                 });
             }
         }
@@ -326,8 +479,8 @@ impl EndpointGuardPolicy {
             .allowed_suffixes
             .iter()
             .any(|suffix| matches_domain_suffix(&host, suffix))
-            || (!self.allowed_suffixes.is_empty()
-                && is_official_github_releases_updater_url(kind, trimmed, &host, &parsed));
+            || (kind == EndpointKind::UpdaterManifest
+                && self.is_within_updater_release_origin(trimmed));
         if !permitted {
             return Err(EndpointGuardError::HostNotAllowlisted { host });
         }
@@ -412,7 +565,8 @@ impl EndpointGuardPolicy {
             workspace: self.validate_url(EndpointKind::Workspace, &profile.workspace_url)?,
             control_api: self.validate_url(EndpointKind::ControlApi, &profile.control_api_url)?,
             slow_plane: self.validate_url(EndpointKind::SlowPlane, &profile.slow_plane_url)?,
-            livekit_signal: self.validate_url(EndpointKind::LiveKitSignal, &profile.livekit_ws_url)?,
+            livekit_signal: self
+                .validate_url(EndpointKind::LiveKitSignal, &profile.livekit_ws_url)?,
             updater_manifest: self
                 .validate_url(EndpointKind::UpdaterManifest, &profile.updater_manifest_url)?,
             offline_pack_catalog: self.validate_url(
@@ -550,12 +704,11 @@ fn normalize_and_validate_suffix(raw: &str) -> Result<String, EndpointGuardError
             host: lowered_candidate,
         });
     }
-    let normalized = normalize_fqdn_host(trimmed).ok_or_else(|| {
-        EndpointGuardError::InvalidAllowedSuffix {
+    let normalized =
+        normalize_fqdn_host(trimmed).ok_or_else(|| EndpointGuardError::InvalidAllowedSuffix {
             suffix: raw.to_string(),
             reason: "suffix must be a valid multi-label DNS domain".to_string(),
-        }
-    })?;
+        })?;
     if is_forbidden_legacy_domain(&normalized) {
         return Err(EndpointGuardError::LegacyDomainForbidden { host: normalized });
     }
@@ -602,13 +755,8 @@ pub(crate) fn is_valid_dns_domain(host: &str) -> bool {
 }
 
 pub(crate) fn is_local_or_loopback_host(host: &str) -> bool {
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "localdomain"
-        || host.ends_with(".localdomain")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host.ends_with(".arpa")
+    crate::ssrf_reserved_hosts_gen::is_reserved_host_name(host)
+        || crate::ssrf_reserved_hosts_gen::is_cloud_metadata_host_name(host)
 }
 
 fn matches_domain_suffix(host: &str, suffix: &str) -> bool {
@@ -621,14 +769,9 @@ fn matches_domain_suffix(host: &str, suffix: &str) -> bool {
     false
 }
 
-/// Permits OneSay Desktop's official GitHub Releases flat `/latest.json` updater manifest URLs
-/// strictly for `EndpointKind::UpdaterManifest` without ever opening `github.com` for workspace/API
-/// endpoints or arbitrary paths. Accepts ONLY:
-/// - `https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json`
-/// - `https://github.com/OneSay-AI/onesay-desktop/releases/download/<tag>/latest.json`
-///   (single safe `<tag>` segment matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` without `..`),
-/// with zero `..`, `%`, `\`, control chars, explicit port, query, or fragment.
-pub(crate) fn is_valid_github_release_segment(seg: &str) -> bool {
+/// Returns whether `seg` is a safe release path segment or release asset filename:
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` without `..`.
+pub(crate) fn is_safe_release_path_segment(seg: &str) -> bool {
     let bytes = seg.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 || seg.contains("..") {
         return false;
@@ -639,87 +782,6 @@ pub(crate) fn is_valid_github_release_segment(seg: &str) -> bool {
     bytes
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn has_strict_github_https_authority(raw_trimmed: &str, host: &str, parsed: &Url) -> bool {
-    if host != "github.com" {
-        return false;
-    }
-    if raw_trimmed.contains("..")
-        || raw_trimmed.contains('%')
-        || raw_trimmed.contains('\\')
-        || raw_trimmed.contains('?')
-        || raw_trimmed.contains('#')
-        || raw_trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return false;
-    }
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return false;
-    }
-    // Also reject explicit default port syntax such as `https://github.com:443/...`.
-    if let Some(rest) = raw_trimmed.strip_prefix("https://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.contains(':') || authority.contains('@') {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    true
-}
-
-fn is_official_github_releases_updater_url(
-    kind: EndpointKind,
-    raw_trimmed: &str,
-    host: &str,
-    parsed: &Url,
-) -> bool {
-    if kind != EndpointKind::UpdaterManifest || !has_strict_github_https_authority(raw_trimmed, host, parsed) {
-        return false;
-    }
-
-    let path = parsed.path();
-    if path == "/OneSay-AI/onesay-desktop/releases/latest/download/latest.json" {
-        return true;
-    }
-    if let Some(tag) = path
-        .strip_prefix("/OneSay-AI/onesay-desktop/releases/download/")
-        .and_then(|s| s.strip_suffix("/latest.json"))
-    {
-        return is_valid_github_release_segment(tag);
-    }
-    false
-}
-
-/// Validates an official GitHub Releases binary artifact download URL for `updater_manifest.rs`:
-/// strictly `https://github.com/OneSay-AI/onesay-desktop/releases/download/<tag>/<filename>`
-/// with safe `<tag>` and `<filename>` segments and zero traversal/ports/queries/fragments.
-pub(crate) fn is_official_github_releases_asset_url(
-    raw_trimmed: &str,
-    host: &str,
-    parsed: &Url,
-) -> bool {
-    if !has_strict_github_https_authority(raw_trimmed, host, parsed) {
-        return false;
-    }
-    if let Some(rest) = parsed
-        .path()
-        .strip_prefix("/OneSay-AI/onesay-desktop/releases/download/")
-    {
-        let mut parts = rest.split('/');
-        if let (Some(tag), Some(filename), None) = (parts.next(), parts.next(), parts.next()) {
-            return is_valid_github_release_segment(tag)
-                && is_valid_github_release_segment(filename);
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -862,11 +924,17 @@ mod tests {
 
         // UpdaterManifest NEVER allows loopback or plain HTTP even in dev mode.
         assert!(matches!(
-            dev_guard.validate_url(EndpointKind::UpdaterManifest, "http://127.0.0.1:3000/latest.json"),
+            dev_guard.validate_url(
+                EndpointKind::UpdaterManifest,
+                "http://127.0.0.1:3000/latest.json"
+            ),
             Err(EndpointGuardError::InsecureScheme { .. })
         ));
         assert!(matches!(
-            dev_guard.validate_url(EndpointKind::UpdaterManifest, "https://localhost/latest.json"),
+            dev_guard.validate_url(
+                EndpointKind::UpdaterManifest,
+                "https://localhost/latest.json"
+            ),
             Err(EndpointGuardError::LocalHostForbidden { .. })
         ));
 
@@ -887,7 +955,9 @@ mod tests {
             "ws://rtc.onesay.com",
         ] {
             assert!(
-                dev_guard.validate_url(EndpointKind::Workspace, blocked).is_err()
+                dev_guard
+                    .validate_url(EndpointKind::Workspace, blocked)
+                    .is_err()
                     || (blocked.starts_with("ws://")
                         && dev_guard
                             .validate_url(EndpointKind::LiveKitSignal, blocked)
@@ -936,6 +1006,23 @@ mod tests {
             guard.validate_url(EndpointKind::Workspace, "https://box.localdomain/path"),
             Err(EndpointGuardError::LocalHostForbidden { .. })
         ));
+        for reserved in [
+            "https://kubernetes.default.svc/path",
+            "https://kubernetes.default/path",
+            "https://metadata.tencentyun.com/latest",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://printer.home.arpa/path",
+            "https://nas.lan/path",
+            "https://agent.livekit.cloud/path",
+        ] {
+            assert!(
+                matches!(
+                    guard.validate_url(EndpointKind::Workspace, reserved),
+                    Err(EndpointGuardError::LocalHostForbidden { .. })
+                ),
+                "expected LocalHostForbidden for {reserved}"
+            );
+        }
         assert!(matches!(
             guard.validate_url(
                 EndpointKind::UpdaterManifest,
@@ -943,6 +1030,101 @@ mod tests {
             ),
             Err(EndpointGuardError::InvalidUrl { .. })
         ));
+    }
+
+    #[test]
+    fn reserved_host_predicate_blocks_unicode_nfkc_and_post_32_variants() {
+        for bad in [
+            "localhost",
+            "LOCALHOST.",
+            "localhost.localdomain",
+            "kubernetes.default",
+            "kubernetes.default.svc",
+            "metadata.tencentyun.com",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "localhost\u{3002}localdomain",
+            "kubernetes\u{FF0E}default\u{FF0E}svc",
+            "metadata\u{FF61}tencentyun\u{FF61}com",
+            "\u{FF4C}\u{FF4F}\u{FF43}\u{FF41}\u{FF4C}\u{FF48}\u{FF4F}\u{FF53}\u{FF54}.localdomain",
+            "kubernetes.default.\u{017F}vc",
+            "\u{212A}ubernetes.default",
+            "metadata.tencentyun.com\u{200B}",
+            "local\u{00AD}host",
+            "localhost.localdomain\u{3002}",
+            // DR-110 r1a: full 15-range UTS-46 ignored set, trailing ignorables after root dot, and U+FE52 dot.
+            "local\u{FE0F}host",
+            "local\u{2061}host",
+            "metadata\u{FE0F}.tencentyun.com",
+            "metadata\u{2061}.google.internal",
+            "local\u{180B}host",
+            "localhost\u{E0100}",
+            "localhost\u{FE00}",
+            "localhost\u{2062}",
+            "local\u{3164}host",
+            "local\u{FFA0}host",
+            "local\u{1BCA0}host",
+            "local\u{1D173}host",
+            "metadata.tencentyun.com.\u{200B}",
+            "localhost.\u{200B}",
+            "localhost.\u{FE0F}",
+            "foo\u{FE52}localhost",
+            "metadata\u{FE52}google\u{FE52}internal",
+            "\u{4E2D}\u{56FD}.localhost",
+            "\u{1E9E}.localdomain",
+            "\u{08A0}.localhost",
+            "\u{1F980}.metadata.tencentyun.com",
+        ] {
+            assert!(
+                is_local_or_loopback_host(bad),
+                "expected reserved host match for {bad:?}"
+            );
+        }
+        for ok in [
+            "",
+            ".",
+            "localhost..",
+            "localhost.\u{200B}.",
+            "example\u{FE0F}.com",
+            "api.example.com",
+            "evilmetadata.tencentyun.com",
+            "metadata.tencentyun.com.example",
+            "cdn.tencentyun.com",
+            "svc.example.com",
+            "localdomain.example.com",
+            "\u{4E2D}\u{56FD}.cn",
+            "m\u{00FC}nchen.de",
+            "xn--fiqs8s.cn",
+            "\u{0130}nternal",
+        ] {
+            assert!(
+                !is_local_or_loopback_host(ok),
+                "expected non-reserved host for {ok:?}"
+            );
+        }
+        for bad_meta in [
+            "metadata\u{FE0F}.tencentyun.com",
+            "metadata\u{2061}.google.internal",
+            "metadata.tencentyun.com.\u{200B}",
+            "metadata\u{FE52}google\u{FE52}internal",
+            "metadata\u{E0100}.google.internal",
+        ] {
+            assert!(
+                crate::ssrf_reserved_hosts_gen::is_cloud_metadata_host_name(bad_meta),
+                "expected cloud metadata host match for {bad_meta:?}"
+            );
+        }
+        for ok_internal in [
+            "control-api",
+            "control-api.onesay.svc",
+            "agent-runtime.onesay-region-a.internal",
+        ] {
+            assert!(
+                !crate::ssrf_reserved_hosts_gen::is_cloud_metadata_host_name(ok_internal),
+                "operator internal host must not match cloud metadata predicate: {ok_internal:?}"
+            );
+        }
     }
 
     #[test]
@@ -988,11 +1170,17 @@ mod tests {
             Err(EndpointGuardError::HostNotAllowlisted { .. })
         ));
         assert!(matches!(
-            guard.validate_url(EndpointKind::Workspace, "https://agent.onesay.com.attacker.net"),
+            guard.validate_url(
+                EndpointKind::Workspace,
+                "https://agent.onesay.com.attacker.net"
+            ),
             Err(EndpointGuardError::HostNotAllowlisted { .. })
         ));
         assert!(matches!(
-            guard.validate_url(EndpointKind::Workspace, "https://user:pass@agent.onesay.com"),
+            guard.validate_url(
+                EndpointKind::Workspace,
+                "https://user:pass@agent.onesay.com"
+            ),
             Err(EndpointGuardError::EmbeddedCredentialsForbidden)
         ));
         assert!(matches!(
@@ -1052,7 +1240,8 @@ mod tests {
             guard.validate_url(EndpointKind::ControlApi, &double_encoded),
             Err(EndpointGuardError::TokenPlanKeyForbidden)
         );
-        let mixed_invalid_byte = format!("https://api.onesay.com/v1?k=%FF{}%2d{}%2d123", "sk", "sp");
+        let mixed_invalid_byte =
+            format!("https://api.onesay.com/v1?k=%FF{}%2d{}%2d123", "sk", "sp");
         assert_eq!(
             guard.validate_url(EndpointKind::ControlApi, &mixed_invalid_byte),
             Err(EndpointGuardError::TokenPlanKeyForbidden)
@@ -1084,51 +1273,131 @@ mod tests {
         );
     }
 
+    /// The release channel origin used by the release-origin tests (any configured catalog value
+    /// works; the guard itself holds no release host).
+    const TEST_RELEASE_ORIGIN: &str = "https://github.com/OneSay-AI/onesay-desktop/releases";
+
     #[test]
-    fn allows_official_github_releases_flat_latest_json_for_updater_only() {
-        let guard = policy_for_onesay_com();
+    fn updater_release_origins_come_only_from_configuration_and_stay_scoped() {
         let gh_latest =
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json";
-        let ep_latest = guard
-            .validate_url(EndpointKind::UpdaterManifest, gh_latest)
-            .expect("official GitHub Releases latest/download/latest.json must pass");
-        assert_eq!(ep_latest.host, "github.com");
-
         let gh_tagged =
             "https://github.com/OneSay-AI/onesay-desktop/releases/download/v0.1.0-preview.1/latest.json";
-        let ep_tagged = guard
-            .validate_url(EndpointKind::UpdaterManifest, gh_tagged)
-            .expect("official GitHub Releases download/<tag>/latest.json must pass");
-        assert_eq!(ep_tagged.host, "github.com");
 
-        // Arbitrary GitHub repos, traversal/encoded bypasses, non-default/explicit ports,
-        // query/fragment suffixes, backslashes, and non-updater endpoint kinds MUST fail closed.
+        // Without a configured release origin the release host is just another unlisted host:
+        // the guard has no hard-coded exception.
+        let suffix_only = policy_for_onesay_com();
+        assert!(suffix_only.updater_release_origins().is_empty());
+        for url in [gh_latest, gh_tagged] {
+            assert!(matches!(
+                suffix_only.validate_url(EndpointKind::UpdaterManifest, url),
+                Err(EndpointGuardError::HostNotAllowlisted { .. })
+            ));
+        }
+
+        // With the catalog's release origin, flat manifests inside the scope pass.
+        let guard = policy_for_onesay_com()
+            .with_updater_release_origins([TEST_RELEASE_ORIGIN])
+            .expect("release origin must parse");
+        assert_eq!(
+            guard.updater_release_origins()[0].as_url_prefix(),
+            TEST_RELEASE_ORIGIN
+        );
+        for url in [gh_latest, gh_tagged] {
+            let ep = guard
+                .validate_url(EndpointKind::UpdaterManifest, url)
+                .expect("manifest inside the configured release origin must pass");
+            assert_eq!(ep.host, "github.com");
+        }
+
+        // Other repositories, prefix-boundary spoofs, traversal/encoded bypasses, ports, query,
+        // fragment, backslashes, and every non-updater endpoint kind MUST fail closed.
         for blocked in [
             "https://github.com/attacker/evil/releases/latest/download/latest.json",
+            "https://github.com/OneSay-AI/onesay-desktop-evil/releases/latest/download/latest.json",
+            "https://github.com/OneSay-AI/onesay-desktop/releasesx/latest/download/latest.json",
+            "https://github.com/OneSay-AI/onesay-desktop/releases",
+            "https://github.com/OneSay-AI/onesay-desktop/releases/",
             "https://github.com/OneSay-AI/onesay-desktop/releases/../../../attacker/evil/releases/latest/download/latest.json",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/%2e%2e/%2e%2e/evil/latest.json",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/../../evil/latest.json",
-            "https://github.com/OneSay-AI/onesay-desktop/releases/download/v0.1.0/../../evil/latest.json",
             "https://github.com/OneSay-AI/onesay-desktop/releases/download/v0..1/latest.json",
-            "https://github.com/OneSay-AI/onesay-desktop/releases/download/nested/tag/latest.json",
+            "https://github.com/OneSay-AI/onesay-desktop/releases/download//latest.json",
             "https://github.com:8443/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
             "https://github.com:443/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
+            "https://user@github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json?foo=bar",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json#frag",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json?",
             "https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json#",
             r"https://github.com/OneSay-AI/onesay-desktop/releases/latest\download/latest.json",
+            "http://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
+            "https://api.github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json",
         ] {
             assert!(
                 guard
                     .validate_url(EndpointKind::UpdaterManifest, blocked)
                     .is_err(),
-                "disallowed GitHub updater URL must fail closed: {blocked}"
+                "updater URL outside the configured release origin must fail closed: {blocked}"
             );
         }
-        assert!(matches!(
-            guard.validate_url(EndpointKind::Workspace, gh_latest),
-            Err(EndpointGuardError::HostNotAllowlisted { .. })
-        ));
+        for kind in [
+            EndpointKind::Workspace,
+            EndpointKind::ControlApi,
+            EndpointKind::SlowPlane,
+            EndpointKind::OfflineEngineCatalog,
+        ] {
+            assert!(matches!(
+                guard.validate_url(kind, gh_latest),
+                Err(EndpointGuardError::HostNotAllowlisted { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn updater_release_origin_entries_are_validated_fail_closed() {
+        let parsed = UpdaterReleaseOrigin::parse("https://Releases.Example.com/desktop/")
+            .expect("trailing slash and host case normalize");
+        assert_eq!(parsed.host, "releases.example.com");
+        assert_eq!(parsed.path_prefix, "/desktop");
+        assert_eq!(
+            UpdaterReleaseOrigin::parse("https://releases.example.com")
+                .unwrap()
+                .path_prefix,
+            ""
+        );
+
+        let legacy = format!("https://releases.{}", synthetic_legacy_host(None));
+        let token = format!("https://releases.example.com/{}-{}-x", "sk", "sp");
+        for bad in [
+            "",
+            "http://releases.example.com/desktop",
+            "releases.example.com/desktop",
+            "https://releases.example.com:443/desktop",
+            "https://user@releases.example.com/desktop",
+            "https://releases.example.com/desktop?x=1",
+            "https://releases.example.com/desktop#x",
+            "https://releases.example.com/de%73ktop",
+            "https://releases.example.com/../desktop",
+            "https://releases.example.com//desktop",
+            r"https://releases.example.com\desktop",
+            "https://releases.example.com/desk top",
+            "https://127.0.0.1/desktop",
+            "https://localhost/desktop",
+            "https://intranet/desktop",
+            legacy.as_str(),
+        ] {
+            assert!(
+                UpdaterReleaseOrigin::parse(bad).is_err(),
+                "release origin must be rejected: {bad:?}"
+            );
+        }
+        assert_eq!(
+            UpdaterReleaseOrigin::parse(&token),
+            Err(EndpointGuardError::TokenPlanKeyForbidden)
+        );
+        assert!(policy_for_onesay_com()
+            .with_updater_release_origins(["https://releases.example.com/desktop", "ftp://x"])
+            .is_err());
     }
 }

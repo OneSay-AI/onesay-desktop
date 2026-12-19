@@ -1,0 +1,29 @@
+[package]
+name = "onesay-computer-use-helper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "OneSay Desktop's Computer Use helper process: the upstream helper, built unchanged under OneSay's name."
+autobins = false
+
+# The helper process's entry point is the vendored upstream file (bytes unchanged, OneSay file name; see THIRD_PARTY_NOTICES). It
+# mounts the vendored protocol and Computer Use server modules beside it.
+[[bin]]
+name = "onesay-computer-use-helper"
+path = "../upstream/bin/onesay_computer_use_helper.rs"
+
+[dependencies]
+base64 = "0.23"
+serde_json = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = { workspace = true }
+windows = { workspace = true }
+
+# Upstream's own code, built unchanged, has exactly these two warnings (listed in the local upstream proposal). They are allowed for
+# this package only; the desktop package's lints are not relaxed.
+[lints.rust]
+unused_mut = "allow"
+dead_code = "allow"

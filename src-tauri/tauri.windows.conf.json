@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "binaries/onesay-computer-use/onesay-computer-use-helper.exe": "binaries/onesay-computer-use/onesay-computer-use-helper.exe"
+    }
+  }
+}

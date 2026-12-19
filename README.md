@@ -2,7 +2,7 @@
 
 Lightweight (<25 MB) cross-platform Tauri v2 + Rust desktop companion for OneSay.
 
-Current release: `v0.1.0-preview.3` (bundle version `0.1.0`)
+Current release: `v0.1.0-preview.4` (bundle version `0.1.0`)
 
 ## Public Preview Downloads & SHA-256 Verification
 
@@ -55,6 +55,7 @@ OneSay Desktop uses the stock Tauri v2 updater plugin (`tauri-plugin-updater`) w
 1. Each GitHub Release publishes a flat static updater manifest at `https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json` with `version: "0.1.0"`, full release tag notes, and detached `.sig` signatures for `windows-x86_64`, `darwin-aarch64`, `darwin-x86_64`, and `linux-x86_64`.
 2. Release builds embed only the public minisign verification key via `ONESAY_UPDATER_MINISIGN_PUBKEY` at build time; private signing keys are never stored in this repository.
 3. The desktop client refuses any update archive whose cryptographic signature does not verify against the embedded minisign public key or whose endpoint fails `EndpointGuard` HTTPS allowlist validation.
+4. The client runs the updater with `requireSignedVersion`: each signature's trusted comment records the version it was signed for (Tauri CLI 2.12.0 or later), and an update whose signed version differs from the `version` in `latest.json` is refused, so a modified manifest cannot downgrade to an older signed release. `scripts/build-release-manifest.mjs` refuses to publish a signature that is not signed for the release's bundle version.
 
 ## Building from Source
 
@@ -62,7 +63,7 @@ OneSay Desktop uses the stock Tauri v2 updater plugin (`tauri-plugin-updater`) w
 
 - Node.js 22+
 - Rust 1.90+ (with `cargo` and `rustup`)
-- Tauri v2 CLI (`cargo install tauri-cli --version "^2.5" --locked`)
+- Tauri v2 CLI 2.13.1 (`cargo install tauri-cli --version "=2.13.1" --locked`; updater signatures need 2.12.0 or later, which records the app version in each signature)
 - Platform WebView / GUI prerequisites:
   - **Windows:** WebView2 Runtime & MSVC Build Tools
   - **macOS:** Xcode Command Line Tools
@@ -82,7 +83,11 @@ OneSay Desktop uses the stock Tauri v2 updater plugin (`tauri-plugin-updater`) w
    ```bash
    node scripts/package-preflight.mjs --unsigned-dev --target auto --require-dist --emit-overlay tauri-dev.overlay.json
    ```
-4. Build the Tauri v2 desktop bundle:
+4. On Windows, build the Computer Use helper and stage it for the bundle (`src-tauri/tauri.windows.conf.json` bundles it; other platforms skip this step):
+   ```bash
+   node scripts/stage-computer-use-helper.mjs
+   ```
+5. Build the Tauri v2 desktop bundle:
    ```bash
    cargo tauri build --features tauri-shell --config tauri-dev.overlay.json
    ```

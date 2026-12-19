@@ -43,6 +43,11 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "resources": {
+      "../licenses/npm-dependencies.txt": "licenses/npm-dependencies.txt",
+      "../licenses/rust-dependencies.txt": "licenses/rust-dependencies.txt",
+      "../licenses/upstream-notices.txt": "licenses/upstream-notices.txt"
+    },
     "createUpdaterArtifacts": true,
     "publisher": "OneSay",
     "category": "Productivity",
@@ -61,6 +66,7 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "entitlements": "entitlements.plist",
+      "infoPlist": "Info.plist",
       "hardenedRuntime": true
     },
     "linux": {
@@ -71,9 +77,17 @@
     }
   },
   "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "onesay"
+        ]
+      }
+    },
     "updater": {
       "pubkey": "",
       "endpoints": [],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }

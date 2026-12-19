@@ -2,6 +2,7 @@ node_modules/
 ui/dist/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/binaries/
 dist-artifacts/
 release-artifacts/
 release-bundle/

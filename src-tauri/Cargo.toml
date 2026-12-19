@@ -6,6 +6,8 @@ authors = ["OneSay"]
 license = "Apache-2.0"
 edition = "2021"
 rust-version = "1.90"
+# An application, never published to a registry (cargo-about leaves it out of the third-party notices, about.toml).
+publish = false
 
 [lib]
 name = "onesay_agent_desktop"
@@ -18,25 +20,158 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Enable full Tauri v2 desktop shell bindings and minisign updater plugin when building
-# the installable Windows/macOS/Linux bundle. Keeping the security core testable without
-# GUI system libraries allows headless CI verification of all Rust guards.
-tauri-shell = ["dep:tauri", "dep:tauri-plugin-updater"]
+# Enable full Tauri v2 desktop shell bindings, the stock single-instance guard, the stock
+# deep-link protocol handler (`onesay://`), the stock minisign updater plugin, the stock
+# opener plugin (system browser for external links and desktop OAuth hand-off), and stock
+# notification/log/store/autostart plugins when building the installable Windows/macOS/Linux
+# bundle. Keeping the security core testable without GUI system libraries allows headless CI
+# verification of all Rust guards.
+tauri-shell = [
+    "dep:tauri",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-deep-link",
+    "dep:tauri-plugin-updater",
+    "dep:tauri-plugin-opener",
+    "dep:tauri-plugin-notification",
+    "dep:tauri-plugin-log",
+    "dep:tauri-plugin-store",
+    "dep:tauri-plugin-autostart",
+    "dep:tokio",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rand",
+    "dep:webview2-com",
+    "dep:winreg",
+]
+# Shell glue tests on Tauri's MockRuntime (updater against a mock HTTP endpoint, guarded
+# workspace window, single-instance relaunch focus, deep-link callback dispatch): `cargo test --features shell-tests`.
+shell-tests = ["tauri-shell", "tauri/test"]
 
 [dependencies]
+base64 = "0.23"
 getrandom = "0.2"
 hex = "0.4"
+log = "0.4"
+minisign-verify = "0.3"
+# OneSay Rust SDK (Control API client for RFC 8628 desktop pairing & device token exchange;
+# default-features = false disables ureq's TLS stack so desktop reuses reqwest + rustls 0.23).
+onesay-sdk = { path = "onesay-sdk", default-features = false }
+semver = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+time = { version = "0.3", features = ["parsing"] }
 url = "2.5"
 
 tauri = { version = "2.5", optional = true, features = ["tray-icon"] }
+tauri-plugin-deep-link = { version = "2.6", optional = true }
 tauri-plugin-updater = { version = "2.7", optional = true }
+tauri-plugin-opener = { version = "2.7", optional = true }
+tauri-plugin-notification = { version = "2.8", optional = true }
+tauri-plugin-log = { version = "2.10", optional = true }
+tauri-plugin-store = { version = "2.5", optional = true }
+tokio = { version = "1", optional = true, features = ["sync", "time", "net", "rt"] }
+# Control desktop device channel WebSocket client (`GET /v1/desktop-devices:connect`, DR-202): reuses the exact same
+# `rustls` 0.23 + `rustls-native-certs` TLS stack already locked by `tauri-plugin-updater` / `reqwest` (no second TLS stack).
+tokio-tungstenite = { version = "0.29", optional = true, default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["sink", "std"] }
+# Reuses the exact `reqwest` 0.13 + `rustls` 0.23 (`ring`) stack already locked by `tauri-plugin-updater`
+# to supply `onesay_sdk::control::HttpTransport` with zero second TLS stack.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring"] }
+# The vendored upstream Computer Use host file (`upstream/computer_use_runtime.rs`) names `rand::RngCore` and `rand::rng()` from
+# the upstream release's own `rand = "0.9"`; only the feature that function needs. (`rand` 0.10 in the lock is
+# tauri-plugin-notification's; its API is not this one.)
+rand = { version = "0.9", optional = true, default-features = false, features = ["thread_rng"] }
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = { version = "2.5", optional = true }
+tauri-plugin-autostart = { version = "2.7", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# OS Credential Manager backend for paired desktop device credentials (Windows-native only;
+# Linux intentionally has no keyring/secret-service/D-Bus dependency and fails closed).
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+webview2-com = { version = "0.39", optional = true }
+winreg = { version = "0.56", optional = true }
+# The upstream modules vendored unchanged under `upstream/`, and upstream-derived ports, name the
+# crates `windows` and `windows_core` (its `#[implement]` macro): these two entries are the upstream
+# release's own (same versions, same features), so they build as shipped.
+windows-core = { workspace = true }
+windows = { workspace = true }
+# OneSay's own Windows code uses the `windows` release that Tauri's webview stack (wry,
+# webview2-com) locks, narrowed strictly to the Win32 modules this crate actually imports
+# (`computer_use_server/mod.rs` desktop lock check + `webview_recovery.rs` COM Interface).
+windows-tauri = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_StationsAndDesktops",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# OS Keychain backend for paired desktop device credentials (macOS native Security.framework only).
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+core-foundation = { version = "0.10", features = ["link"] }
+core-graphics = { version = "0.25", features = ["link", "highsierra", "elcapitan"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSPasteboard", "NSRunningApplication", "NSWorkspace", "block2", "libc"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSError", "NSString", "NSURL"] }
 
 [build-dependencies]
 tauri-build = { version = "2.2", features = [] }
+
+# The Computer Use helper (upstream's helper process, built unchanged under OneSay's name) is its own small member package,
+# so its lint table can allow the two warnings of upstream's code without relaxing this package's lints (QPD-060).
+[workspace]
+members = ["computer-use-helper"]
+exclude = ["onesay-sdk"]
+
+[workspace.dependencies]
+# The upstream release's own `windows` and `windows-core` entries (same versions, same features), shared by this package's
+# vendored modules and by the helper package.
+windows-core = "0.61.2"
+windows = { version = "0.61.3", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Data_Xml_Dom",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Notifications",
+    "Win32_UI_Shell",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "UI_Notifications",
+] }
 
 [profile.release]
 # Size-oriented release profile supporting the <25 MB installer target.

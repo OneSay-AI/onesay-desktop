@@ -199,7 +199,7 @@ fn validate_and_read_regions(path: &Path) -> (PathBuf, String) {
     }
     if contains_forbidden_token_plan_key(trimmed) {
         panic!(
-            "embedded regions catalog '{}' contains forbidden restricted personal token-plan key",
+            "embedded regions catalog '{}' contains a forbidden restricted personal token-plan key",
             canonical.display()
         );
     }

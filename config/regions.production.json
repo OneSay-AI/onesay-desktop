@@ -5,6 +5,9 @@
     "onesay.com"
   ],
   "additional_icp_domain_suffixes": [],
+  "updater_release_origins": [
+    "https://github.com/OneSay-AI/onesay-desktop/releases"
+  ],
   "regions": {
     "primary": {
       "region_id": "primary",

@@ -20,6 +20,10 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSy
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import {
+  isCloudMetadataHostName,
+  isReservedHostName,
+} from "../ui/ssrf-reserved-hosts.generated.mjs";
 
 export const DEFAULT_PUBLIC_REPO = "OneSay-AI/onesay-desktop";
 export const REQUIRED_PLATFORMS = Object.freeze([
@@ -47,6 +51,11 @@ export const REQUIRED_PLATFORM_ARTIFACTS = Object.freeze({
     requiredSignedUpdater: Object.freeze(["appimage"]),
   }),
 });
+
+// First Tauri CLI release that records the app version in the trusted comment of updater
+// signatures ("Record the app version in the trusted comment of updater signatures", tauri-cli
+// 2.12.0, 2026-09-26); the desktop updater requires it (`requireSignedVersion`).
+export const MIN_SIGNED_VERSION_TAURI_CLI = "2.12.0";
 
 export const GENERATED_MANIFEST_FILES = Object.freeze([
   "SHA256SUMS.txt",
@@ -191,11 +200,8 @@ export function validateBaseUrl(rawUrl) {
     throw new Error(`base URL must use a DNS domain name, got '${host}'`);
   }
   if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".arpa") ||
+    isReservedHostName(host) ||
+    isCloudMetadataHostName(host) ||
     host === "invalid" ||
     host.endsWith(".invalid")
   ) {
@@ -482,6 +488,44 @@ export function validateSignatureText(rawBytes, filename) {
 }
 
 /**
+ * Reads the version a Tauri updater signature was signed for: the `version:` field of the
+ * minisign trusted comment (tab-separated `key:value` pairs such as
+ * `timestamp:1700000000\tfile:app.tar.gz\tversion:1.2.3`), which Tauri CLI >= 2.12.0 writes from
+ * the app version and the stock updater reads (`tauri-plugin-updater` `signed_version`). Returns
+ * `null` when the signature carries no trusted comment or no version (older CLI releases).
+ */
+export function readSignedVersion(signatureCompactBase64) {
+  const decoded = Buffer.from(String(signatureCompactBase64 ?? ""), "base64").toString("utf8");
+  const trustedLine = decoded.split(/\r?\n/u).find((line) => line.startsWith("trusted comment:"));
+  if (!trustedLine) {
+    return null;
+  }
+  for (const field of trustedLine.slice("trusted comment:".length).trim().split("\t")) {
+    if (field.startsWith("version:")) {
+      return field.slice("version:".length);
+    }
+  }
+  return null;
+}
+
+/**
+ * Fails closed unless an updater signature is signed for exactly `bundleVersion`, the version
+ * `latest.json` announces. Installed clients run the stock updater with `requireSignedVersion`
+ * and refuse anything else, so a release that would not pass is never published.
+ */
+export function assertSignedForVersion(signatureCompactBase64, bundleVersion, filename) {
+  const signed = readSignedVersion(signatureCompactBase64);
+  if (signed === null || signed.replace(/^v+/u, "") !== bundleVersion) {
+    throw new Error(
+      `updater signature '${filename}' is signed for version ${JSON.stringify(signed)} but latest.json announces ` +
+        `'${bundleVersion}': build with Tauri CLI >= ${MIN_SIGNED_VERSION_TAURI_CLI} (it records the app version in ` +
+        "the signature) from a tree whose tauri.conf.json version is the bundle version",
+    );
+  }
+  return signed;
+}
+
+/**
  * Recursively collects release artifacts from `artifactsDir` while strictly refusing symlinks,
  * path traversal, duplicate flat asset names, empty files, and unrecognized artifacts.
  */
@@ -683,6 +727,7 @@ export function buildReleaseManifests({
     }
 
     const sigItem = signaturesByTarget.get(signedCandidate.filename);
+    assertSignedForVersion(sigItem.signatureText, bundleVersion, sigItem.filename);
     const updaterUrl = buildAssetUrl(resolvedBaseUrl, signedCandidate.filename);
 
     latestPlatforms[platform] = {

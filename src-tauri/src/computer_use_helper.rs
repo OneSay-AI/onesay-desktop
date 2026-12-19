@@ -1,3 +1,6 @@
+// Derived from upstream source under the Apache License 2.0; see THIRD_PARTY_NOTICES in the public
+// export for the project, release and upstream files. Changed by OneSay (Apache-2.0 section 4(b)):
+// rewritten for OneSay Desktop; the upstream behaviour it follows is kept.
 use crate::approval_gate::{
     compute_action_digest, ApprovalError, ApprovalGate, ApprovalGrant, HighRiskActionKind,
 };
@@ -173,6 +176,12 @@ pub enum HelperError {
     InvalidBrowserFormRequest { reason: String },
     #[error("explicit single-use user approval required: {0}")]
     ApprovalRequired(#[from] ApprovalError),
+    #[error("native computer use is disabled by default until explicitly enabled by the user")]
+    ComputerUseDisabled,
+    #[error("host capability '{capability}' is permanently prohibited: {reason}")]
+    HostCapabilityProhibited { capability: String, reason: String },
+    #[error("native platform execution failed ({code}): {detail}")]
+    PlatformExecutionFailed { code: String, detail: String },
     #[error("platform backend not wired in this build: {detail}")]
     PlatformAdapterUnavailable { detail: String },
 }
@@ -283,23 +292,21 @@ impl WorkspaceSandbox {
             })?;
 
         let root_path = PathBuf::from(matching_root);
-        let root_meta = fs::symlink_metadata(&root_path).map_err(|err| {
-            HelperError::FilesystemCheckFailed {
+        let root_meta =
+            fs::symlink_metadata(&root_path).map_err(|err| HelperError::FilesystemCheckFailed {
                 path: matching_root.clone(),
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
         if root_meta.file_type().is_symlink() {
             return Err(HelperError::SymlinkEscapeBlocked {
                 path: matching_root.clone(),
             });
         }
-        let canonical_root = fs::canonicalize(&root_path).map_err(|err| {
-            HelperError::FilesystemCheckFailed {
+        let canonical_root =
+            fs::canonicalize(&root_path).map_err(|err| HelperError::FilesystemCheckFailed {
                 path: matching_root.clone(),
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
         let canonical_root_str = normalize_canonical_fs_path(&canonical_root)?;
 
         // Walk every relative segment beneath the root (UTF-8 and Windows case-insensitivity safe)
@@ -409,9 +416,13 @@ pub trait ComputerUseBackend {
     ) -> Result<ActionReceipt, HelperError>;
 }
 
-/// Compile-time OS adapter metadata wiring Windows WinRT/D3D11, macOS ScreenCaptureKit,
-/// and Linux XDG Desktop Portal / PipeWire. All unimplemented native execution operations
-/// fail closed with `PlatformAdapterUnavailable` rather than returning fabricated success receipts.
+/// Cross-platform policy adapter wired to `crate::computer_use_server::adapter`.
+///
+/// Default policy stays disabled (`ComputerUsePolicy::default().enabled == false`,
+/// `COMPUTER_USE_OPEN == false`); native Windows Computer Use execution lives exclusively in the
+/// bundled `onesay-computer-use-helper` process behind `crate::computer_use_host` and single-use
+/// `ApprovalGate`, while host shell (`EX-01`) and arbitrary host filesystem mutations (`EX-02`)
+/// remain permanently prohibited.
 #[derive(Debug, Clone, Default)]
 pub struct NativePlatformAdapter;
 
@@ -445,16 +456,6 @@ impl NativePlatformAdapter {
             OsSandboxProfile::LinuxBubblewrapSeccomp
         }
     }
-
-    fn unavailable(&self, operation: &str) -> HelperError {
-        HelperError::PlatformAdapterUnavailable {
-            detail: format!(
-                "{operation} on {:?} ({:?}) is fail-closed until native OS bridge is wired",
-                self.backend_kind(),
-                self.sandbox_profile()
-            ),
-        }
-    }
 }
 
 impl ComputerUseBackend for NativePlatformAdapter {
@@ -467,17 +468,13 @@ impl ComputerUseBackend for NativePlatformAdapter {
     }
 
     fn capture_display(&self, req: &CaptureRequest) -> Result<CaptureFrameMeta, HelperError> {
-        if req.max_width == 0 || req.max_height == 0 {
-            return Err(HelperError::InvalidCaptureDimensions);
-        }
-        Err(self.unavailable("capture_display"))
+        let policy = crate::computer_use_server::ComputerUsePolicy::default();
+        crate::computer_use_server::adapter::capture_display(&policy, req)
     }
 
     fn dispatch_input(&self, req: &InputActionRequest) -> Result<ActionReceipt, HelperError> {
-        if req.target_window_title.trim().is_empty() {
-            return Err(HelperError::MissingTargetWindow);
-        }
-        Err(self.unavailable("dispatch_input"))
+        let policy = crate::computer_use_server::ComputerUsePolicy::default();
+        crate::computer_use_server::adapter::dispatch_input(&policy, req)
     }
 
     fn write_workspace_file(
@@ -485,11 +482,11 @@ impl ComputerUseBackend for NativePlatformAdapter {
         _authorized_path: &Path,
         _byte_len: usize,
     ) -> Result<ActionReceipt, HelperError> {
-        Err(self.unavailable("write_workspace_file"))
+        crate::computer_use_server::adapter::prohibit_host_fs("write_workspace_file")
     }
 
     fn delete_workspace_file(&self, _authorized_path: &Path) -> Result<ActionReceipt, HelperError> {
-        Err(self.unavailable("delete_workspace_file"))
+        crate::computer_use_server::adapter::prohibit_host_fs("delete_workspace_file")
     }
 
     fn execute_shell_command(
@@ -498,14 +495,15 @@ impl ComputerUseBackend for NativePlatformAdapter {
         _normalized_program: &str,
         _args: &[String],
     ) -> Result<ActionReceipt, HelperError> {
-        Err(self.unavailable("execute_shell_command"))
+        crate::computer_use_server::adapter::prohibit_host_shell()
     }
 
     fn submit_authenticated_browser_form(
         &self,
-        _req: &BrowserFormSubmitRequest,
+        req: &BrowserFormSubmitRequest,
     ) -> Result<ActionReceipt, HelperError> {
-        Err(self.unavailable("submit_authenticated_browser_form"))
+        let policy = crate::computer_use_server::ComputerUsePolicy::default();
+        crate::computer_use_server::adapter::submit_authenticated_browser_form(&policy, req)
     }
 }
 
@@ -538,10 +536,60 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
         self.backend.capture_display(req)
     }
 
+    /// Captures a display frame strictly after consuming a single-use `ApprovalGrant` bound to
+    /// the canonical `CaptureRequest` JSON payload.
+    pub fn capture_display_approved(
+        &self,
+        req: &CaptureRequest,
+        gate: &mut ApprovalGate,
+        grant: &ApprovalGrant,
+    ) -> Result<CaptureFrameMeta, HelperError> {
+        if req.max_width == 0 || req.max_height == 0 {
+            return Err(HelperError::InvalidCaptureDimensions);
+        }
+        let target = format!("display:{}", req.display_index);
+        let expected_digest = compute_action_digest(
+            HighRiskActionKind::ComputerUseObserve,
+            &target,
+            &canonical_capture_payload(req),
+        );
+        gate.consume_grant(
+            grant,
+            HighRiskActionKind::ComputerUseObserve,
+            &expected_digest,
+        )?;
+        self.backend.capture_display(req)
+    }
+
     pub fn dispatch_input(&self, req: &InputActionRequest) -> Result<ActionReceipt, HelperError> {
         if req.target_window_title.trim().is_empty() {
             return Err(HelperError::MissingTargetWindow);
         }
+        self.backend.dispatch_input(req)
+    }
+
+    /// Dispatches interactive input strictly after consuming a single-use `ApprovalGrant` bound to
+    /// the target window title and canonical `InputActionRequest` JSON payload.
+    pub fn dispatch_input_approved(
+        &self,
+        req: &InputActionRequest,
+        gate: &mut ApprovalGate,
+        grant: &ApprovalGrant,
+    ) -> Result<ActionReceipt, HelperError> {
+        let title = req.target_window_title.trim();
+        if title.is_empty() {
+            return Err(HelperError::MissingTargetWindow);
+        }
+        let expected_digest = compute_action_digest(
+            HighRiskActionKind::ComputerUseInput,
+            title,
+            &canonical_input_payload(req),
+        );
+        gate.consume_grant(
+            grant,
+            HighRiskActionKind::ComputerUseInput,
+            &expected_digest,
+        )?;
         self.backend.dispatch_input(req)
     }
 
@@ -562,7 +610,6 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
         path: &str,
         gate: &mut ApprovalGate,
         grant: &ApprovalGrant,
-        now_ms: u64,
     ) -> Result<ActionReceipt, HelperError> {
         let authorized = self.sandbox.authorize_real_path(path, true)?;
         let target = normalize_canonical_fs_path(&authorized)?;
@@ -571,7 +618,7 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
             &target,
             &canonical_file_delete_payload(&target),
         );
-        gate.consume_grant(grant, HighRiskActionKind::FileDelete, &expected_digest, now_ms)?;
+        gate.consume_grant(grant, HighRiskActionKind::FileDelete, &expected_digest)?;
         self.backend.delete_workspace_file(&authorized)
     }
 
@@ -582,7 +629,6 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
         req: &ShellCommandRequest,
         gate: &mut ApprovalGate,
         grant: &ApprovalGrant,
-        now_ms: u64,
     ) -> Result<ActionReceipt, HelperError> {
         let normalized_program = req.program.trim();
         if normalized_program.is_empty() {
@@ -596,12 +642,7 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
             &canonical_dir,
             &canonical_payload,
         );
-        gate.consume_grant(
-            grant,
-            HighRiskActionKind::ShellCommand,
-            &expected_digest,
-            now_ms,
-        )?;
+        gate.consume_grant(grant, HighRiskActionKind::ShellCommand, &expected_digest)?;
         self.backend
             .execute_shell_command(&authorized_dir, normalized_program, &req.args)
     }
@@ -613,7 +654,6 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
         req: &BrowserFormSubmitRequest,
         gate: &mut ApprovalGate,
         grant: &ApprovalGrant,
-        now_ms: u64,
     ) -> Result<ActionReceipt, HelperError> {
         let normalized_origin = validate_browser_form_request(req)?;
         let canonical_payload = canonical_browser_form_payload(req)?;
@@ -626,10 +666,17 @@ impl<B: ComputerUseBackend> ComputerUseHelper<B> {
             grant,
             HighRiskActionKind::BrowserAuthenticatedFormSubmit,
             &expected_digest,
-            now_ms,
         )?;
         self.backend.submit_authenticated_browser_form(req)
     }
+}
+
+pub fn canonical_capture_payload(req: &CaptureRequest) -> String {
+    serde_json::to_string(req).expect("canonical JSON serialization is infallible")
+}
+
+pub fn canonical_input_payload(req: &InputActionRequest) -> String {
+    serde_json::to_string(req).expect("canonical JSON serialization is infallible")
 }
 
 #[derive(Serialize)]
@@ -699,11 +746,10 @@ pub fn validate_browser_form_request(
             });
         }
     };
-    let host = normalize_fqdn_host(raw_domain).ok_or_else(|| {
-        HelperError::InvalidBrowserFormRequest {
+    let host =
+        normalize_fqdn_host(raw_domain).ok_or_else(|| HelperError::InvalidBrowserFormRequest {
             reason: format!("malformed DNS host '{raw_domain}'"),
-        }
-    })?;
+        })?;
     if is_local_or_loopback_host(&host) || is_forbidden_legacy_domain(&host) {
         return Err(HelperError::InvalidBrowserFormRequest {
             reason: format!("host '{host}' is forbidden for browser form submission"),
@@ -917,7 +963,10 @@ mod tests {
                 category: ActionCategory::WorkspaceFileWrite,
                 backend: self.backend_kind(),
                 sandbox_profile: self.sandbox_profile(),
-                summary: format!("mock write {byte_len} bytes at {}", authorized_path.display()),
+                summary: format!(
+                    "mock write {byte_len} bytes at {}",
+                    authorized_path.display()
+                ),
             })
         }
         fn delete_workspace_file(
@@ -971,11 +1020,9 @@ mod tests {
             Err(HelperError::InvalidRoot { .. })
         ));
 
-        let posix_sandbox = WorkspaceSandbox::with_case_sensitivity(
-            ["/Users/demo/OneSayWorkspace"],
-            false,
-        )
-        .expect("case-sensitive sandbox created");
+        let posix_sandbox =
+            WorkspaceSandbox::with_case_sensitivity(["/Users/demo/OneSayWorkspace"], false)
+                .expect("case-sensitive sandbox created");
 
         assert!(posix_sandbox
             .authorize_path("/Users/demo/OneSayWorkspace/reports/q4.pdf")
@@ -999,20 +1046,51 @@ mod tests {
     }
 
     #[test]
-    fn native_adapter_fails_closed_for_all_unwired_operations() {
+    fn native_adapter_delegates_to_computer_use_server_with_default_disabled_and_ex01_ex02() {
         let adapter = NativePlatformAdapter;
+        assert_eq!(
+            adapter.capture_display(&CaptureRequest {
+                display_index: 0,
+                max_width: 1280,
+                max_height: 720,
+                redact_password_fields: true,
+            }),
+            Err(HelperError::ComputerUseDisabled)
+        );
+        assert_eq!(
+            adapter.dispatch_input(&InputActionRequest {
+                target_window_title: "Notes".to_string(),
+                operation: InputOperation::KeyboardType {
+                    text: "hi".to_string(),
+                },
+            }),
+            Err(HelperError::ComputerUseDisabled)
+        );
         assert!(matches!(
             adapter.write_workspace_file(Path::new("/workspace/a.txt"), 10),
-            Err(HelperError::PlatformAdapterUnavailable { .. })
+            Err(HelperError::HostCapabilityProhibited { capability, .. })
+                if capability == "write_workspace_file"
         ));
         assert!(matches!(
             adapter.delete_workspace_file(Path::new("/workspace/a.txt")),
-            Err(HelperError::PlatformAdapterUnavailable { .. })
+            Err(HelperError::HostCapabilityProhibited { capability, .. })
+                if capability == "delete_workspace_file"
         ));
         assert!(matches!(
             adapter.execute_shell_command(Path::new("/workspace"), "ls", &[]),
-            Err(HelperError::PlatformAdapterUnavailable { .. })
+            Err(HelperError::HostCapabilityProhibited { capability, .. })
+                if capability == "execute_shell_command"
         ));
+        assert_eq!(
+            adapter.submit_authenticated_browser_form(&BrowserFormSubmitRequest {
+                target_origin: "https://erp.example.com".to_string(),
+                target_path: "/submit".to_string(),
+                form_action_summary: "Submit".to_string(),
+                field_names: vec!["amount".to_string()],
+                form_values_sha256: "a".repeat(64),
+            }),
+            Err(HelperError::ComputerUseDisabled)
+        );
     }
 
     #[test]
@@ -1048,13 +1126,13 @@ mod tests {
             .unwrap();
 
         let receipt = helper
-            .delete_workspace_file(&file_str, &mut gate, &grant, 200)
+            .delete_workspace_file(&file_str, &mut gate, &grant)
             .expect("approved delete passes against real temp workspace");
         assert_eq!(receipt.category, ActionCategory::WorkspaceFileDelete);
 
         // Replay must fail.
         assert!(matches!(
-            helper.delete_workspace_file(&file_str, &mut gate, &grant, 250),
+            helper.delete_workspace_file(&file_str, &mut gate, &grant),
             Err(HelperError::ApprovalRequired(ApprovalError::ReplayBlocked))
         ));
 

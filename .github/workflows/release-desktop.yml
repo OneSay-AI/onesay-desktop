@@ -4,7 +4,8 @@
 #   actions/setup-node@v4, actions/cache@v4, actions/upload-artifact@v4, actions/download-artifact@v4).
 # - Rust & Tauri actions pinned to official maintained release refs
 #   (dtolnay/rust-toolchain@stable, swatinem/rust-cache@v2, tauri-apps/tauri-action@v0)
-#   and Tauri v2 CLI installed explicitly via `cargo install tauri-cli --version "^2.5" --locked`.
+#   and Tauri v2 CLI pinned exactly via `cargo install tauri-cli --version "=2.13.1" --locked`
+#   (updater signatures must record the app version: Tauri CLI 2.12.0 or later).
 #   Repository administrators may tighten these refs to immutable commit SHAs per release policy.
 name: Release OneSay Desktop
 
@@ -141,16 +142,22 @@ jobs:
         uses: actions/cache@v4 # pinned official v4 release
         with:
           path: ~/.cargo/bin/cargo-tauri*
-          key: cargo-tauri-v2.5-${{ runner.os }}-${{ runner.arch }}
+          key: cargo-tauri-2.13.1-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install locked Tauri v2 CLI
         shell: bash
         run: |
           set -euo pipefail
           if ! command -v cargo-tauri >/dev/null 2>&1; then
-            cargo install tauri-cli --version "^2.5" --locked
+            cargo install tauri-cli --version "=2.13.1" --locked
           fi
-          cargo tauri --version
+          # Updater signatures must record the app version (requireSignedVersion); refuse any other CLI.
+          ACTUAL="$(cargo tauri --version)"
+          echo "${ACTUAL}"
+          if [ "${ACTUAL##* }" != "2.13.1" ]; then
+            echo "ERROR: expected Tauri CLI 2.13.1, found '${ACTUAL}'" >&2
+            exit 1
+          fi
 
       - name: Install Linux Tauri system dependencies
         if: matrix.runner == 'ubuntu-22.04'
@@ -177,6 +184,11 @@ jobs:
             --regions config/regions.production.json \
             --require-dist \
             --emit-overlay tauri-release.overlay.json
+
+      - name: Stage the Computer Use helper (Windows)
+        if: matrix.runner == 'windows-latest'
+        shell: bash
+        run: node scripts/stage-computer-use-helper.mjs
 
       - name: Build Tauri bundles and updater signatures
         uses: tauri-apps/tauri-action@v0 # pinned official v0 release

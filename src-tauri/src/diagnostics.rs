@@ -1,3 +1,6 @@
+// Derived from upstream source under the Apache License 2.0; see THIRD_PARTY_NOTICES in the public
+// export for the project, release and upstream files. Changed by OneSay (Apache-2.0 section 4(b)):
+// rewritten for OneSay Desktop; the upstream behaviour it follows is kept.
 use crate::commands::DesktopRuntimeState;
 use crate::computer_use_helper::{OsSandboxProfile, PlatformBackendKind};
 use crate::endpoint_guard::{
@@ -136,6 +139,7 @@ fn error_code_for_guard_error(err: &EndpointGuardError) -> &'static str {
         EndpointGuardError::TokenPlanKeyForbidden => "token_plan_key_forbidden",
         EndpointGuardError::HostNotAllowlisted { .. } => "host_not_allowlisted",
         EndpointGuardError::EmptyRegionId => "empty_region_id",
+        EndpointGuardError::InvalidUpdaterReleaseOrigin { .. } => "invalid_updater_release_origin",
     }
 }
 
@@ -247,7 +251,10 @@ where
 {
     let active = state.active_region();
     let endpoint_inputs = [
-        (EndpointKind::Workspace, active.workspace.normalized_url.as_str()),
+        (
+            EndpointKind::Workspace,
+            active.workspace.normalized_url.as_str(),
+        ),
         (
             EndpointKind::ControlApi,
             active.control_api.normalized_url.as_str(),
@@ -300,7 +307,7 @@ where
         case_insensitive: state.computer_use_helper.sandbox().is_case_insensitive(),
     };
 
-    let pending_count = state.approval_gate.count_pending_readonly(host_now_ms);
+    let pending_count = state.approval_gate.count_pending_readonly();
     let approval_gate = ApprovalGateDiagnostic {
         pending_count,
         host_clock_ok: host_now_ms > 0,
@@ -384,13 +391,15 @@ where
     let any_bridge_degraded = local_bridges
         .iter()
         .any(|b| b.health == DiagnosticHealthStatus::Degraded);
-    let overall_health = if !active_region_valid || !approval_gate.host_clock_ok || any_bridge_action_required {
-        DiagnosticHealthStatus::ActionRequired
-    } else if any_bridge_degraded || offline_engine.state_label == "failed" || pending_count > 0 {
-        DiagnosticHealthStatus::Degraded
-    } else {
-        DiagnosticHealthStatus::Healthy
-    };
+    let overall_health =
+        if !active_region_valid || !approval_gate.host_clock_ok || any_bridge_action_required {
+            DiagnosticHealthStatus::ActionRequired
+        } else if any_bridge_degraded || offline_engine.state_label == "failed" || pending_count > 0
+        {
+            DiagnosticHealthStatus::Degraded
+        } else {
+            DiagnosticHealthStatus::Healthy
+        };
 
     LocalDiagnosticsReport {
         schema_version: 1,
@@ -428,7 +437,15 @@ mod tests {
         )
         .expect("template state must boot");
 
-        let sensitive_principal = "usr_secret_principal_987654321";
+        // The trusted local principal is bound on the Rust side (OS account + install id).
+        state
+            .apply_boot_preferences(None, Some("usr_secret_principal_987654321"))
+            .expect("local principal binds");
+        let sensitive_principal = state
+            .local_principal_id()
+            .expect("local principal bound")
+            .to_string();
+        assert!(sensitive_principal.contains("usr_secret_principal_987654321"));
         state
             .toggle_local_bridge_at(
                 ToggleLocalBridgeRequest {
@@ -436,7 +453,6 @@ mod tests {
                     enabled: true,
                     disclaimer_accepted: true,
                     disclaimer_version: CURRENT_DISCLAIMER_VERSION.to_string(),
-                    accepted_by_principal_id: Some(sensitive_principal.to_string()),
                     revoke_disclaimer_on_disable: false,
                 },
                 10_000,
@@ -447,9 +463,10 @@ mod tests {
         let active_before = state.active_region_id.clone();
         let bridges_before = state.local_bridge.list_channels();
 
-        let report = collect_local_diagnostics_with_env(&state, DesktopLocale::ZhCn, 20_000, |name| {
-            name == ALLOWED_DOMAIN_SUFFIXES_ENV
-        });
+        let report =
+            collect_local_diagnostics_with_env(&state, DesktopLocale::ZhCn, 20_000, |name| {
+                name == ALLOWED_DOMAIN_SUFFIXES_ENV
+            });
 
         assert_eq!(state.active_region_id, active_before);
         assert_eq!(state.local_bridge.list_channels(), bridges_before);
@@ -480,7 +497,8 @@ mod tests {
 
         let json = serde_json::to_string(&report).expect("diagnostics serializes cleanly");
         assert!(
-            !json.contains(sensitive_principal),
+            !json.contains(&sensitive_principal)
+                && !json.contains("usr_secret_principal_987654321"),
             "read-only diagnostics MUST NEVER expose raw principal IDs"
         );
         assert!(
@@ -490,15 +508,23 @@ mod tests {
 
         // Endpoint sanitizer strips userinfo, query tokens, fragments, and redacts forbidden prefixes.
         let policy = EndpointGuardPolicy::from_allowed_suffixes(["example.com"]).unwrap();
-        let leaked_url = "https://alice:topsecretpass@api.example.com/v1?access_token=bearer_xyz123#frag_secret";
-        let sanitized = sanitize_endpoint_for_diagnostics(EndpointKind::ControlApi, leaked_url, &policy);
+        let leaked_url =
+            "https://alice:topsecretpass@api.example.com/v1?access_token=bearer_xyz123#frag_secret";
+        let sanitized =
+            sanitize_endpoint_for_diagnostics(EndpointKind::ControlApi, leaked_url, &policy);
         assert!(!sanitized.policy_valid);
         assert_eq!(
             sanitized.error_code.as_deref(),
             Some("embedded_credentials_forbidden")
         );
         let sanitized_json = serde_json::to_string(&sanitized).unwrap();
-        for forbidden in ["alice", "topsecretpass", "access_token", "bearer_xyz123", "frag_secret"] {
+        for forbidden in [
+            "alice",
+            "topsecretpass",
+            "access_token",
+            "bearer_xyz123",
+            "frag_secret",
+        ] {
             assert!(
                 !sanitized_json.contains(forbidden),
                 "sanitized endpoint diagnostic leaked secret fragment: {forbidden}"
@@ -506,10 +532,14 @@ mod tests {
         }
 
         let token_sample = format!("https://api.example.com/?k={}-{}-leak", "sk", "sp");
-        let redacted = sanitize_endpoint_for_diagnostics(EndpointKind::ControlApi, &token_sample, &policy);
+        let redacted =
+            sanitize_endpoint_for_diagnostics(EndpointKind::ControlApi, &token_sample, &policy);
         assert!(!redacted.policy_valid);
         assert_eq!(redacted.host, "redacted");
-        assert_eq!(redacted.error_code.as_deref(), Some("token_plan_key_forbidden"));
+        assert_eq!(
+            redacted.error_code.as_deref(),
+            Some("token_plan_key_forbidden")
+        );
     }
 
     #[test]
@@ -521,9 +551,15 @@ mod tests {
         )
         .unwrap();
 
-        state.local_bridge.disable_channel(LocalBridgeChannel::PersonalQq, true);
-        let report = collect_local_diagnostics_with_env(&state, DesktopLocale::Ja, 50_000, |_| false);
-        assert_eq!(report.overall_health, DiagnosticHealthStatus::ActionRequired);
+        state
+            .local_bridge
+            .disable_channel(LocalBridgeChannel::PersonalQq, true);
+        let report =
+            collect_local_diagnostics_with_env(&state, DesktopLocale::Ja, 50_000, |_| false);
+        assert_eq!(
+            report.overall_health,
+            DiagnosticHealthStatus::ActionRequired
+        );
         let qq = report
             .local_bridges
             .iter()

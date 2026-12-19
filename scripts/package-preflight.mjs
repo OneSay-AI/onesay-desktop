@@ -26,6 +26,8 @@ import {
   isForbiddenLegacyHost,
   isLocalHost,
   normalizeFqdnHost,
+  parseUpdaterReleaseOrigins,
+  validateCatalogRegionDefaults,
   validateDesktopEndpoint,
 } from "../ui/contracts.mjs";
 
@@ -295,61 +297,158 @@ function validateDesktopIcons(desktopRoot, tauriConf, errors) {
   }
 }
 
-const OFFICIAL_GITHUB_LATEST_MANIFEST_PATH = "/OneSay-AI/onesay-desktop/releases/latest/download/latest.json";
-const OFFICIAL_GITHUB_TAGGED_PREFIX = "/OneSay-AI/onesay-desktop/releases/download/";
-const OFFICIAL_GITHUB_TAGGED_SUFFIX = "/latest.json";
-const SAFE_RELEASE_TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+/**
+ * Validates an updater manifest URL from the regions catalog exactly as Rust `EndpointGuard`
+ * does at boot: a templated (`{{target}}/{{arch}}`) or flat URL on an allowlisted domain suffix,
+ * or a flat URL inside one of the catalog's `updater_release_origins`. Templated URLs are only
+ * accepted on allowlisted suffixes (Rust percent-encodes the placeholders, which a release
+ * origin never accepts), so preflight and the shipped binary agree.
+ */
+export function validateCatalogUpdaterUrl(rawUpdater, { allowedSuffixes = [], updaterReleaseOrigins = [] } = {}) {
+  const raw = String(rawUpdater ?? "").trim();
+  const expanded = raw.replaceAll("{{target}}", "windows-x86_64").replaceAll("{{arch}}", "x86_64");
+  const suffixResult = validateDesktopEndpoint(expanded, {
+    kind: "updater_manifest",
+    extraAllowedSuffixes: allowedSuffixes,
+  });
+  if (suffixResult.ok || suffixResult.code !== "host_not_allowlisted") return suffixResult;
+  return validateDesktopEndpoint(raw, {
+    kind: "updater_manifest",
+    extraAllowedSuffixes: allowedSuffixes,
+    updaterReleaseOrigins,
+  });
+}
 
 /**
- * Strictly validates OneSay Desktop's official GitHub Releases flat `/latest.json` updater URLs
- * matching Rust `endpoint_guard::is_official_github_releases_updater_url` 1:1.
- * Rejects `..`, `%`, `\`, control chars, explicit ports (including `:443` / `:8443`), userinfo,
- * queries, fragments, and any path outside the two exact official release shapes.
+ * Checks the macOS microphone prerequisites of the bundle: `bundle.macOS.infoPlist` names a file
+ * inside `src-tauri/` whose `NSMicrophoneUsageDescription` is a non-empty string (without it macOS
+ * refuses microphone access), and the hardened-runtime entitlements grant
+ * `com.apple.security.device.audio-input`.
  */
-export function isOfficialGithubReleasesUpdaterUrl(rawUrl) {
-  const trimmed = String(rawUrl ?? "").trim();
-  if (
-    !trimmed ||
-    trimmed.includes("..") ||
-    trimmed.includes("%") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("?") ||
-    trimmed.includes("#") ||
-    // eslint-disable-next-line no-control-regex
-    /[\x00-\x1f\x7f]/u.test(trimmed)
-  ) {
-    return false;
-  }
-  if (!trimmed.startsWith("https://")) return false;
-  const authority = trimmed.slice("https://".length).split("/", 1)[0] ?? "";
-  if (!authority || authority.includes(":")) return false;
+export function inspectMacMicrophoneUsage(desktopRoot, tauriConf) {
+  const errors = [];
+  const tauriDir = join(desktopRoot, "src-tauri");
+  const readInsideTauriDir = (relPath, label) => {
+    if (typeof relPath !== "string" || !relPath.trim()) {
+      errors.push(`tauri.conf.json bundle.macOS.${label} must name a file in src-tauri/`);
+      return null;
+    }
+    const normalized = relPath.trim().replaceAll("\\", "/");
+    if (normalized.startsWith("/") || /^[A-Za-z]:/u.test(normalized) || normalized.split("/").includes("..")) {
+      errors.push(`tauri.conf.json bundle.macOS.${label} must be a relative path inside src-tauri/ (got '${relPath}')`);
+      return null;
+    }
+    const fullPath = join(tauriDir, normalized);
+    if (!existsSync(fullPath)) {
+      errors.push(`missing macOS bundle file referenced by bundle.macOS.${label}: src-tauri/${normalized}`);
+      return null;
+    }
+    return readFileSync(fullPath, "utf8");
+  };
 
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
+  const macOS = tauriConf?.bundle?.macOS ?? {};
+  const infoPlist = readInsideTauriDir(macOS.infoPlist, "infoPlist");
+  if (infoPlist !== null) {
+    const usage = /<key>\s*NSMicrophoneUsageDescription\s*<\/key>\s*<string>([^<]*)<\/string>/u.exec(infoPlist);
+    if (!usage || !usage[1].trim()) {
+      errors.push(
+        "src-tauri Info.plist must declare a non-empty NSMicrophoneUsageDescription (macOS refuses microphone access without it)",
+      );
+    }
   }
+  const entitlements = readInsideTauriDir(macOS.entitlements, "entitlements");
   if (
-    parsed.protocol !== "https:" ||
-    parsed.username ||
-    parsed.password ||
-    parsed.port !== "" ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
+    entitlements !== null &&
+    !/<key>\s*com\.apple\.security\.device\.audio-input\s*<\/key>\s*<true\s*\/>/u.test(entitlements)
   ) {
-    return false;
+    errors.push("macOS entitlements must grant com.apple.security.device.audio-input under the hardened runtime");
   }
-  const host = normalizeFqdnHost(parsed.hostname);
-  if (host !== "github.com") return false;
+  return { ok: errors.length === 0, errors };
+}
 
-  const pathname = parsed.pathname;
-  if (pathname === OFFICIAL_GITHUB_LATEST_MANIFEST_PATH) return true;
-  if (pathname.startsWith(OFFICIAL_GITHUB_TAGGED_PREFIX) && pathname.endsWith(OFFICIAL_GITHUB_TAGGED_SUFFIX)) {
-    const tag = pathname.slice(OFFICIAL_GITHUB_TAGGED_PREFIX.length, -OFFICIAL_GITHUB_TAGGED_SUFFIX.length);
-    return SAFE_RELEASE_TAG_PATTERN.test(tag) && !tag.includes("..");
+export const REQUIRED_DEEP_LINK_SCHEME = "onesay";
+
+/**
+ * Checks desktop deep-link protocol registration (`onesay://`) across `tauri.conf.json`
+ * (`plugins.deep-link.desktop.schemes`) and macOS `Info.plist` (`CFBundleURLTypes` /
+ * `CFBundleURLSchemes`). Rejects missing, malformed, or unexpected URL schemes fail-closed.
+ */
+export function inspectDeepLinkRegistration(desktopRoot, tauriConf) {
+  const errors = [];
+  const desktopCfg = tauriConf?.plugins?.["deep-link"]?.desktop;
+  const entries = Array.isArray(desktopCfg)
+    ? desktopCfg
+    : desktopCfg && typeof desktopCfg === "object"
+      ? [desktopCfg]
+      : [];
+
+  if (entries.length === 0) {
+    errors.push(
+      `tauri.conf.json plugins.deep-link.desktop must declare schemes: ["${REQUIRED_DEEP_LINK_SCHEME}"]`,
+    );
+  } else {
+    const schemes = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry) || !Array.isArray(entry.schemes)) {
+        errors.push("tauri.conf.json plugins.deep-link.desktop entry must declare a schemes array");
+        continue;
+      }
+      for (const rawScheme of entry.schemes) {
+        if (typeof rawScheme !== "string" || !/^[a-z][a-z0-9+.-]{0,31}$/u.test(rawScheme)) {
+          errors.push(
+            `tauri.conf.json plugins.deep-link.desktop.schemes contains invalid scheme ${JSON.stringify(rawScheme)}`,
+          );
+          continue;
+        }
+        schemes.push(rawScheme);
+      }
+    }
+    if (!schemes.includes(REQUIRED_DEEP_LINK_SCHEME)) {
+      errors.push(
+        `tauri.conf.json plugins.deep-link.desktop.schemes must register '${REQUIRED_DEEP_LINK_SCHEME}'`,
+      );
+    }
+    const unexpected = schemes.filter((s) => s !== REQUIRED_DEEP_LINK_SCHEME);
+    if (unexpected.length > 0) {
+      errors.push(
+        `tauri.conf.json plugins.deep-link.desktop.schemes contains unapproved scheme(s): ${unexpected.join(", ")}`,
+      );
+    }
   }
-  return false;
+
+  const tauriDir = join(desktopRoot, "src-tauri");
+  const infoPlistRel = tauriConf?.bundle?.macOS?.infoPlist;
+  if (typeof infoPlistRel === "string" && infoPlistRel.trim()) {
+    const normalized = infoPlistRel.trim().replaceAll("\\", "/");
+    if (
+      !normalized.startsWith("/") &&
+      !/^[A-Za-z]:/u.test(normalized) &&
+      !normalized.split("/").includes("..")
+    ) {
+      const infoPlistPath = join(tauriDir, normalized);
+      if (existsSync(infoPlistPath)) {
+        const plistXml = readFileSync(infoPlistPath, "utf8");
+        const hasUrlTypes = /<key>\s*CFBundleURLTypes\s*<\/key>\s*<array>[\s\S]*?<\/array>/u.test(plistXml);
+        const schemesBlock = /<key>\s*CFBundleURLSchemes\s*<\/key>\s*<array>([\s\S]*?)<\/array>/u.exec(plistXml);
+        const plistSchemes = schemesBlock
+          ? [...schemesBlock[1].matchAll(/<string>\s*([^<\s]+)\s*<\/string>/gu)].map((m) => m[1])
+          : [];
+        if (!hasUrlTypes || !plistSchemes.includes(REQUIRED_DEEP_LINK_SCHEME)) {
+          errors.push(
+            `src-tauri Info.plist must declare CFBundleURLTypes/CFBundleURLSchemes containing '${REQUIRED_DEEP_LINK_SCHEME}'`,
+          );
+        }
+        const extraPlistSchemes = plistSchemes.filter((s) => s !== REQUIRED_DEEP_LINK_SCHEME);
+        if (extraPlistSchemes.length > 0) {
+          errors.push(
+            `src-tauri Info.plist CFBundleURLSchemes contains unapproved scheme(s): ${extraPlistSchemes.join(", ")}`,
+          );
+        }
+      }
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
 }
 
 const RFC_TLD_PATTERN = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/u;
@@ -548,11 +647,29 @@ function validateRegionsCatalog(catalog, { unsignedDev, errors }) {
     return { updaterEndpoints: [], regionIds: [] };
   }
 
-  const defaultRegion = typeof catalog.default_region === "string" ? catalog.default_region.trim() : "";
-  if (!defaultRegion || (defaultRegion !== "auto" && !Object.hasOwn(catalog.regions, defaultRegion))) {
-    errors.push(
-      `regions catalog default_region '${String(catalog.default_region ?? "")}' must be "auto" or an existing region key`,
-    );
+  // default_region / auto_region_order: the same rule Rust applies at boot (never key order).
+  const regionDefaults = validateCatalogRegionDefaults(catalog);
+  if (!regionDefaults.ok) {
+    errors.push(`regions catalog ${regionDefaults.reason}`);
+  }
+
+  // updater_release_origins: release channels allowed to serve flat updater manifests/artifacts
+  // outside the allowlisted suffixes (configuration only; no host is built into the guard).
+  let updaterReleaseOrigins = [];
+  if (catalog.updater_release_origins !== undefined) {
+    const parsedOrigins = parseUpdaterReleaseOrigins(catalog.updater_release_origins);
+    if (!parsedOrigins.ok) {
+      errors.push(`regions catalog updater_release_origins: ${parsedOrigins.code} (${parsedOrigins.reason})`);
+    } else {
+      updaterReleaseOrigins = parsedOrigins.origins.map((origin) => origin.value);
+      for (const origin of parsedOrigins.origins) {
+        if (!unsignedDev && isPlaceholderInvalidHost(origin.host)) {
+          errors.push(
+            `regions catalog updater_release_origins contains RFC 2606 .invalid placeholder host '${origin.host}' (forbidden in --signed-release / --unsigned-preview mode)`,
+          );
+        }
+      }
+    }
   }
 
   const updaterEndpoints = [];
@@ -572,7 +689,7 @@ function validateRegionsCatalog(catalog, { unsignedDev, errors }) {
       containsForbiddenTokenPlanKey(profile.region_id) ||
       containsForbiddenTokenPlanKey(profile.display_name)
     ) {
-      errors.push(`regions.${regionId} metadata contains forbidden restricted personal token-plan key`);
+      errors.push(`regions.${regionId} metadata contains a forbidden restricted personal token-plan key`);
     }
 
     const checks = [
@@ -601,16 +718,9 @@ function validateRegionsCatalog(catalog, { unsignedDev, errors }) {
         `regions.${regionId}.updater_manifest_url must end with {{target}}/{{arch}}/latest.json or flat /latest.json`,
       );
     }
-    const expandedUpdater = rawUpdater
-      .replaceAll("{{target}}", "windows-x86_64")
-      .replaceAll("{{arch}}", "x86_64");
-    const isOfficialGithubReleaseManifest = isOfficialGithubReleasesUpdaterUrl(expandedUpdater);
-    const updaterAllowedSuffixes = isOfficialGithubReleaseManifest
-      ? [...allowedSuffixes, "github.com"]
-      : allowedSuffixes;
-    const updaterResult = validateDesktopEndpoint(expandedUpdater, {
-      kind: "updater_manifest",
-      extraAllowedSuffixes: updaterAllowedSuffixes,
+    const updaterResult = validateCatalogUpdaterUrl(rawUpdater, {
+      allowedSuffixes,
+      updaterReleaseOrigins,
     });
     if (!updaterResult.ok) {
       errors.push(`regions.${regionId}.updater_manifest_url: ${updaterResult.code} (${updaterResult.reason})`);
@@ -759,9 +869,11 @@ export function buildTauriOverlayConfig({
       createUpdaterArtifacts: !unsignedDev,
     },
     plugins: {
+      // `requireSignedVersion` (stock tauri-plugin-updater option) stays on in every overlay: the
+      // app refuses to check for updates without it (app_updater.rs `updater_disabled_reason`).
       updater: unsignedDev
-        ? { pubkey: "", endpoints: [] }
-        : { pubkey: updaterPubkey.trim(), endpoints: [...updaterEndpoints] },
+        ? { pubkey: "", endpoints: [], requireSignedVersion: true }
+        : { pubkey: updaterPubkey.trim(), endpoints: [...updaterEndpoints], requireSignedVersion: true },
     },
   };
 
@@ -903,17 +1015,56 @@ export function evaluatePackagingPreflight({
   if (tauriConf.plugins?.updater?.pubkey !== "" || (tauriConf.plugins?.updater?.endpoints?.length ?? 0) !== 0) {
     errors.push("base tauri.conf.json must not hardcode updater pubkey or regional endpoints (inject via overlay)");
   }
+  // Stock downgrade protection: the updater refuses an artifact whose signature does not carry the
+  // version latest.json announces (signatures made by Tauri CLI >= 2.12.0 carry it).
+  if (tauriConf.plugins?.updater?.requireSignedVersion !== true) {
+    errors.push("tauri.conf.json plugins.updater.requireSignedVersion must be true (stock updater downgrade protection)");
+  }
   const baseCsp = String(tauriConf.app?.security?.csp ?? "");
   const cspVerdict = validateBaseDesktopCsp(baseCsp);
   if (!cspVerdict.ok) {
     errors.push(...cspVerdict.errors);
   }
   validateDesktopIcons(desktopRoot, tauriConf, errors);
+  // macOS voice prerequisites: NSMicrophoneUsageDescription + audio-input entitlement.
+  errors.push(...inspectMacMicrophoneUsage(desktopRoot, tauriConf).errors);
+  // Desktop deep-link prerequisites: tauri.conf.json plugins.deep-link.desktop.schemes + macOS CFBundleURLTypes.
+  errors.push(...inspectDeepLinkRegistration(desktopRoot, tauriConf).errors);
 
   const caps = JSON.parse(readFileSync(capPath, "utf8"));
-  for (const perm of caps.permissions ?? []) {
-    if (/^shell:|^fs:allow-write/iu.test(perm)) {
-      errors.push(`capabilities/default.json contains overly broad permission: ${perm}`);
+  if (!caps || typeof caps !== "object" || Array.isArray(caps) || !Array.isArray(caps.permissions)) {
+    errors.push("capabilities/default.json must be a JSON object with a permissions array");
+  } else {
+    for (const rawPerm of caps.permissions) {
+      const rawId =
+        typeof rawPerm === "string"
+          ? rawPerm
+          : rawPerm && typeof rawPerm === "object" && !Array.isArray(rawPerm) && typeof rawPerm.identifier === "string"
+            ? rawPerm.identifier
+            : null;
+      if (rawId === null) {
+        errors.push("capabilities/default.json contains an invalid permission entry");
+        continue;
+      }
+      const perm = rawId.trim();
+      if (!perm) {
+        errors.push("capabilities/default.json contains an invalid permission entry");
+        continue;
+      }
+      if (rawId !== perm || /\s/u.test(perm)) {
+        errors.push(
+          `capabilities/default.json contains an invalid permission entry with whitespace: ${JSON.stringify(rawId)}`,
+        );
+      }
+      if (/^shell:|^fs:allow-write/iu.test(perm)) {
+        errors.push(`capabilities/default.json contains overly broad permission: ${perm}`);
+      }
+      // The updater, opener, single-instance, and deep-link plugins are driven by Rust only
+      // (install after user confirmation, system browser hand-off for external links and desktop
+      // OAuth, second-instance focus, and validated onesay:// callbacks); no webview gets their IPC.
+      if (/^(?:updater|opener|single-instance|deep-link):/iu.test(perm)) {
+        errors.push(`capabilities/default.json must not expose plugin IPC to webviews: ${perm}`);
+      }
     }
   }
 
@@ -940,7 +1091,7 @@ export function evaluatePackagingPreflight({
     errors.push("regions catalog contains forbidden legacy domain reference");
   }
   if (containsForbiddenTokenPlanKey(rawRegions)) {
-    errors.push("regions catalog contains forbidden restricted personal token-plan key");
+    errors.push("regions catalog contains a forbidden restricted personal token-plan key");
   }
   const catalog = JSON.parse(rawRegions);
   const { updaterEndpoints, regionIds } = validateRegionsCatalog(catalog, { unsignedDev, errors });
