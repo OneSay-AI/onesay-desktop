@@ -1,6 +1,6 @@
 {
   "name": "onesay-desktop",
-  "version": "0.1.0-preview.4",
+  "version": "0.1.0-preview.5",
   "private": true,
   "type": "module",
   "description": "OneSay Desktop lightweight Tauri v2 companion",

@@ -657,7 +657,7 @@ pub(crate) fn recover_window_for_runtime<R: tauri::Runtime>(
         emit_recovery_status(app, &snap);
     }
 
-    let state = if label == crate::WORKSPACE_WINDOW_LABEL {
+    let mut state = if label == crate::WORKSPACE_WINDOW_LABEL {
         let defaults = WindowState::workspace_default();
         app.get_webview_window(label)
             .map(|window| {
@@ -691,6 +691,18 @@ pub(crate) fn recover_window_for_runtime<R: tauri::Runtime>(
             })
             .unwrap_or_else(|| WindowState::from_config(&cfg))
     };
+
+    if label == crate::SETTINGS_WINDOW_LABEL
+        && crate::tray::clear_compact_close_prompt_for_recovery(app)
+    {
+        // `"main"` crashed while presenting the transient compact close dialog: rebuild it
+        // hidden in standard Settings chrome so a fresh boot does not pop up the full Settings
+        // window or leave TrayRuntimeState stuck in compact mode.
+        state.visible = false;
+        state.focused = false;
+        state.position = None;
+        state.size = None;
+    }
 
     let max_attempts = config.normalized_max_attempts();
     let mut last_error = String::new();

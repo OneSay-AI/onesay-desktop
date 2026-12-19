@@ -397,6 +397,7 @@ pub(crate) fn open_or_focus_workspace_window_blocking_for_runtime<R: tauri::Runt
 
     let focus_existing =
         |existing: tauri::WebviewWindow<R>, parsed_url: url::Url| -> Result<(), String> {
+            let _ = crate::tray::dismiss_compact_close_prompt_if_active_for_runtime(&app);
             let _ = existing.set_title(&window_title);
             let should_navigate = force_navigate
                 || match existing.url() {
@@ -423,6 +424,7 @@ pub(crate) fn open_or_focus_workspace_window_blocking_for_runtime<R: tauri::Runt
 
     match build_guarded_workspace_window(&app, &window_label, &window_title, parsed_url.clone()) {
         Ok(window) => {
+            let _ = crate::tray::dismiss_compact_close_prompt_if_active_for_runtime(&app);
             if let Err(err) = crate::webview_recovery::install_for_runtime(&window) {
                 log::warn!("[webview] recovery hook could not attach to '{window_label}': {err}");
             }
@@ -775,11 +777,7 @@ fn show_settings_window_fallback<R: tauri::Runtime>(
     fallback_locale: crate::tray::DesktopLocale,
 ) {
     use tauri::Manager;
-    if let Some(settings_win) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
-        let _ = settings_win.unminimize();
-        let _ = settings_win.show();
-        let _ = settings_win.set_focus();
-    }
+    let _ = crate::tray::focus_settings_window_for_runtime(app);
     let locale = app
         .try_state::<crate::commands::DesktopStateHandle>()
         .and_then(|state| state.inner.lock().ok().map(|guard| guard.locale))
@@ -851,10 +849,15 @@ pub(crate) fn handle_second_instance_launch<R: tauri::Runtime>(
     use tauri::Manager;
 
     let workspace_exists = app.get_webview_window(WORKSPACE_WINDOW_LABEL).is_some();
-    let settings_visible = app
-        .get_webview_window(SETTINGS_WINDOW_LABEL)
-        .and_then(|w| w.is_visible().ok())
+    let compact_prompt_active = app
+        .try_state::<crate::tray::TrayRuntimeState>()
+        .map(|state| state.is_compact_close_prompt_active())
         .unwrap_or(false);
+    let settings_visible = !compact_prompt_active
+        && app
+            .get_webview_window(SETTINGS_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
     let current_locale = app
         .try_state::<crate::commands::DesktopStateHandle>()
         .and_then(|state| state.inner.lock().ok().map(|guard| guard.locale))
@@ -864,6 +867,7 @@ pub(crate) fn handle_second_instance_launch<R: tauri::Runtime>(
     match action {
         SingleInstanceFocusAction::FocusWorkspaceWindow => {
             if let Some(workspace_win) = app.get_webview_window(WORKSPACE_WINDOW_LABEL) {
+                let _ = crate::tray::dismiss_compact_close_prompt_if_active_for_runtime(app);
                 let _ = workspace_win.unminimize();
                 let _ = workspace_win.show();
                 let _ = workspace_win.set_focus();
@@ -876,10 +880,7 @@ pub(crate) fn handle_second_instance_launch<R: tauri::Runtime>(
             }
         }
         SingleInstanceFocusAction::FocusSettingsWindow => {
-            if let Some(settings_win) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
-                let _ = settings_win.unminimize();
-                let _ = settings_win.show();
-                let _ = settings_win.set_focus();
+            if crate::tray::focus_settings_window_for_runtime(app).is_some() {
                 let _ = crate::tray::refresh_system_tray_menu(app, current_locale, false);
             } else {
                 reopen_workspace_or_fallback(app, current_locale);
@@ -943,6 +944,7 @@ pub(crate) fn handle_deep_link_callback<R: tauri::Runtime>(
     }
 
     if let Some(workspace_win) = app.get_webview_window(WORKSPACE_WINDOW_LABEL) {
+        let _ = crate::tray::dismiss_compact_close_prompt_if_active_for_runtime(app);
         workspace_win
             .navigate(target_url)
             .map_err(|_| "failed to navigate workspace window".to_string())?;
@@ -1199,14 +1201,14 @@ pub mod shell_commands {
     }
 
     /// Acknowledges an active `desktop://close-requested` prompt so the Rust fallback timer
-    /// stands down while the user chooses in the local confirmation dialog.
+    /// stands down while the user chooses in the local confirmation dialog, revealing the compact
+    /// standalone prompt window once the frontend has committed the dialog-only view.
     #[tauri::command]
-    pub fn ack_close_window_request(app: tauri::AppHandle) -> Result<u64, String> {
-        let seq = app
-            .try_state::<crate::tray::TrayRuntimeState>()
-            .map(|tray| tray.ack_close_prompt())
-            .unwrap_or(0);
-        Ok(seq)
+    pub fn ack_close_window_request(
+        app: tauri::AppHandle,
+        seq: Option<u64>,
+    ) -> Result<u64, String> {
+        Ok(crate::tray::ack_close_prompt_for_runtime(&app, seq))
     }
 
     /// Minimizes the active workspace to the system tray (hiding the local settings window too
@@ -1250,10 +1252,15 @@ where
     use tauri::Manager;
 
     let workspace_exists = app.get_webview_window(WORKSPACE_WINDOW_LABEL).is_some();
-    let settings_visible = app
-        .get_webview_window(SETTINGS_WINDOW_LABEL)
-        .and_then(|w| w.is_visible().ok())
+    let compact_prompt_active = app
+        .try_state::<crate::tray::TrayRuntimeState>()
+        .map(|state| state.is_compact_close_prompt_active())
         .unwrap_or(false);
+    let settings_visible = !compact_prompt_active
+        && app
+            .get_webview_window(SETTINGS_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
     let (close_action, locale) = app
         .try_state::<crate::commands::DesktopStateHandle>()
         .and_then(|state| {
@@ -1291,12 +1298,7 @@ where
             let _ = crate::tray::request_close_confirmation_for_runtime(app, ack_timeout);
         }
         WindowCloseAction::HideSettingsWindow => {
-            if let Some(settings_win) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
-                let _ = settings_win.hide();
-            }
-            if let Some(tray_state) = app.try_state::<crate::tray::TrayRuntimeState>() {
-                let _ = tray_state.finish_close_prompt();
-            }
+            crate::tray::dismiss_settings_window_for_runtime(app);
             if !workspace_exists {
                 let _ = crate::tray::refresh_system_tray_menu(app, locale, false);
             }
@@ -2968,6 +2970,320 @@ mod shell_tests {
             SingleInstanceFocusAction::FocusWorkspaceWindow
         );
         assert!(!tray_state.is_workspace_hidden_to_tray());
+    }
+
+    #[test]
+    fn close_policy_ask_uses_compact_standalone_dialog_when_settings_hidden_and_restores_chrome_on_exit_paths(
+    ) {
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+
+        let app = mock_app_with_state();
+        let settings = build_mock_settings_window(&app, false);
+        let url = Url::parse("https://agent.primary.example.invalid/").unwrap();
+        let workspace =
+            build_guarded_workspace_window(app.handle(), WORKSPACE_WINDOW_LABEL, PRODUCT_NAME, url)
+                .expect("guarded workspace window builds");
+
+        let close_events = Arc::new(Mutex::new(
+            Vec::<crate::tray::ClosePromptRequestPayload>::new(),
+        ));
+        let close_events_clone = close_events.clone();
+        settings.listen(crate::tray::TRAY_EVENT_CLOSE_REQUESTED, move |event| {
+            if let Ok(payload) =
+                serde_json::from_str::<crate::tray::ClosePromptRequestPayload>(event.payload())
+            {
+                close_events_clone.lock().unwrap().push(payload);
+            }
+        });
+
+        let open_settings_events = Arc::new(Mutex::new(0usize));
+        let open_settings_events_clone = open_settings_events.clone();
+        settings.listen(crate::tray::TRAY_EVENT_OPEN_SETTINGS, move |_event| {
+            *open_settings_events_clone.lock().unwrap() += 1;
+        });
+
+        let dismissed_events = Arc::new(Mutex::new(0usize));
+        let dismissed_events_clone = dismissed_events.clone();
+        settings.listen(crate::tray::TRAY_EVENT_CLOSE_DISMISSED, move |_event| {
+            *dismissed_events_clone.lock().unwrap() += 1;
+        });
+
+        let workspace_events = Arc::new(Mutex::new(0usize));
+        let workspace_events_clone = workspace_events.clone();
+        workspace.listen(crate::tray::TRAY_EVENT_CLOSE_REQUESTED, move |_event| {
+            *workspace_events_clone.lock().unwrap() += 1;
+        });
+        let workspace_dismissed_events = Arc::new(Mutex::new(0usize));
+        let workspace_dismissed_events_clone = workspace_dismissed_events.clone();
+        workspace.listen(crate::tray::TRAY_EVENT_CLOSE_DISMISSED, move |_event| {
+            *workspace_dismissed_events_clone.lock().unwrap() += 1;
+        });
+
+        let tray_state = app.state::<crate::tray::TrayRuntimeState>();
+
+        // 1. Closing workspace while Settings is hidden prepares compact standalone chrome
+        //    WITHOUT revealing the compact dialog window until the frontend commits and acks.
+        let seq1 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+            app.handle(),
+            false,
+            std::time::Duration::from_millis(80),
+        );
+        assert_eq!(seq1, 1);
+        assert!(tray_state.is_prompt_active());
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(
+            !tray_state.is_compact_close_prompt_revealed(),
+            "compact dialog must stay hidden until standalone DOM is committed and acked"
+        );
+        {
+            let events = close_events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert!(!events[0].settings_was_visible);
+        }
+
+        // 2. Stale/mismatched seq ack is rejected and does NOT reveal the compact dialog;
+        //    matching seq ack reveals it and disarms fallback.
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(99)),
+            0
+        );
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(1)),
+            1
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(tray_state.is_compact_close_prompt_revealed());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!tray_state.is_workspace_hidden_to_tray());
+
+        // 3. Cancel hides the compact dialog, restores Settings chrome, and emits close-dismissed.
+        let before_dismiss = *dismissed_events.lock().unwrap();
+        crate::tray::cancel_close_prompt_for_runtime(app.handle());
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        assert_eq!(*dismissed_events.lock().unwrap(), before_dismiss + 1);
+        // Late ack after dismissal is strictly a no-op and never re-reveals Settings.
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(1)),
+            1
+        );
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+
+        // 4. Minimize to tray from compact prompt hides workspace & prompt, restores chrome,
+        //    and emits close-dismissed.
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            2
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(2)),
+            2
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(tray_state.is_compact_close_prompt_revealed());
+        let before_min = *dismissed_events.lock().unwrap();
+        crate::tray::hide_workspace_to_tray_for_runtime(app.handle(), true);
+        assert!(tray_state.is_workspace_hidden_to_tray());
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        assert_eq!(*dismissed_events.lock().unwrap(), before_min + 1);
+
+        // Restore workspace for remaining checks.
+        assert_eq!(
+            handle_second_instance_launch(app.handle()),
+            SingleInstanceFocusAction::FocusWorkspaceWindow
+        );
+
+        // 5. OS close (Alt+F4) on compact dialog hides it, disarms prompt, restores chrome,
+        //    and emits close-dismissed.
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            3
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(3)),
+            3
+        );
+        let before_os_close = *dismissed_events.lock().unwrap();
+        assert_eq!(
+            handle_window_close_request_for_runtime(
+                app.handle(),
+                SETTINGS_WINDOW_LABEL,
+                std::time::Duration::from_millis(80),
+                false,
+            ),
+            WindowCloseAction::HideSettingsWindow
+        );
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        assert_eq!(*dismissed_events.lock().unwrap(), before_os_close + 1);
+
+        // 6. Opening Settings via tray (emit_open_event = false) emits close-dismissed WITHOUT
+        //    double-emitting TRAY_EVENT_OPEN_SETTINGS; direct focus_settings_window_for_runtime
+        //    emits both close-dismissed and open-settings.
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            4
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(4)),
+            4
+        );
+        let before_tray_open = *open_settings_events.lock().unwrap();
+        let before_tray_dismiss = *dismissed_events.lock().unwrap();
+        assert!(
+            crate::tray::focus_settings_window_for_runtime_with_event(app.handle(), false)
+                .is_some()
+        );
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert_eq!(*open_settings_events.lock().unwrap(), before_tray_open);
+        assert_eq!(*dismissed_events.lock().unwrap(), before_tray_dismiss + 1);
+
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            5
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(5)),
+            5
+        );
+        let before_direct_open = *open_settings_events.lock().unwrap();
+        assert!(crate::tray::focus_settings_window_for_runtime(app.handle()).is_some());
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert_eq!(
+            *open_settings_events.lock().unwrap(),
+            before_direct_open + 1
+        );
+
+        // 7. QuickNewChat (open_or_focus_workspace_window_blocking_for_runtime) and OAuth deep-link
+        //    callback (handle_deep_link_callback) both dismiss an active always-on-top compact prompt.
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            6
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(6)),
+            6
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        let before_qnc_dismiss = *dismissed_events.lock().unwrap();
+        open_or_focus_workspace_window_blocking_for_runtime(
+            app.handle().clone(),
+            WORKSPACE_WINDOW_LABEL.to_string(),
+            PRODUCT_NAME.to_string(),
+            Url::parse("https://agent.primary.example.invalid/?intent=new_chat").unwrap(),
+            true,
+        )
+        .expect("QuickNewChat focuses existing workspace");
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert_eq!(*dismissed_events.lock().unwrap(), before_qnc_dismiss + 1);
+
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            7
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(7)),
+            7
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        let before_dl_dismiss = *dismissed_events.lock().unwrap();
+        let link = "onesay://auth/callback?code=CompactCloseCode_0123456789abc&state=CompactCloseState_0123456789abc";
+        assert!(handle_deep_link_cli_args(
+            app.handle(),
+            &["onesay-desktop", link],
+        ));
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert_eq!(*dismissed_events.lock().unwrap(), before_dl_dismiss + 1);
+
+        // 8. WebView crash recovery on `"main"` while compact close prompt is active clears
+        //    compact/prompt state so `"main"` does not desync or pop up as full Settings.
+        assert_eq!(
+            crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                app.handle(),
+                false,
+                std::time::Duration::from_millis(80),
+            ),
+            8
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(8)),
+            8
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(crate::tray::clear_compact_close_prompt_for_recovery(
+            app.handle()
+        ));
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+
+        // 9. When Settings is ALREADY visible, closing workspace opens modal prompt on Settings
+        //    (settings_was_visible == true, compact mode stays false).
+        assert_eq!(
+            handle_window_close_request_for_runtime(
+                app.handle(),
+                WORKSPACE_WINDOW_LABEL,
+                std::time::Duration::from_millis(80),
+                false,
+            ),
+            WindowCloseAction::PromptCloseConfirmation
+        );
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        {
+            let events = close_events.lock().unwrap();
+            assert!(events.last().unwrap().settings_was_visible);
+        }
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(9)),
+            9
+        );
+        crate::tray::cancel_close_prompt_for_runtime(app.handle());
+        assert!(!tray_state.is_prompt_active());
+        assert_eq!(
+            *workspace_events.lock().unwrap(),
+            0,
+            "remote workspace must NEVER receive desktop://close-requested"
+        );
+        assert_eq!(
+            *workspace_dismissed_events.lock().unwrap(),
+            0,
+            "remote workspace must NEVER receive desktop://close-dismissed"
+        );
     }
 
     #[test]

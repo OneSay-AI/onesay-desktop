@@ -148,6 +148,7 @@ export const TRAY_EVENT_NAMES = Object.freeze({
   OPEN_SETTINGS: "desktop://tray-open-settings",
   CHECK_STATUS: "desktop://tray-check-status",
   CLOSE_REQUESTED: "desktop://close-requested",
+  CLOSE_DISMISSED: "desktop://close-dismissed",
 });
 
 export const REQUIRED_UPDATER_PLATFORMS = Object.freeze([

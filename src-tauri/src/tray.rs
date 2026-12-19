@@ -22,6 +22,11 @@ pub const TRAY_EVENT_CHECK_STATUS: &str = "desktop://tray-check-status";
 /// requests closing the desktop app while the close-window policy is `ask`.
 pub const TRAY_EVENT_CLOSE_REQUESTED: &str = "desktop://close-requested";
 
+/// Frontend event emitted exclusively to the local `"main"` settings window whenever Rust
+/// dismisses, cancels, or supersedes a close confirmation prompt so React resets standalone
+/// dialog state immediately without relying on `document.visibilitychange`.
+pub const TRAY_EVENT_CLOSE_DISMISSED: &str = "desktop://close-dismissed";
+
 /// Milliseconds Rust waits for the local `"main"` window to acknowledge a close confirmation
 /// request before safely falling back to minimizing the workspace to the system tray.
 pub const CLOSE_ACK_TIMEOUT_MS: u64 = 1500;
@@ -36,8 +41,9 @@ pub struct ClosePromptRequestPayload {
 /// Atomic close-confirmation and explicit-quit lifecycle coordinator for the desktop shell.
 ///
 /// Tracks close request sequencing (`close_seq` / `close_ack`), explicit quit state (`quitting`),
-/// and whether the local `"main"` settings window was already open prior to displaying a close
-/// confirmation prompt. Headless-testable without a GUI runtime.
+/// whether the local `"main"` settings window was already open prior to displaying a close
+/// confirmation prompt, and whether `"main"` is currently resized into compact borderless
+/// standalone close-dialog chrome. Headless-testable without a GUI runtime.
 #[derive(Debug, Default)]
 pub struct TrayRuntimeState {
     close_seq: AtomicU64,
@@ -45,7 +51,11 @@ pub struct TrayRuntimeState {
     quitting: AtomicBool,
     prompt_active: AtomicBool,
     settings_was_visible_before_prompt: AtomicBool,
+    compact_close_prompt_active: AtomicBool,
+    compact_close_prompt_revealed: AtomicBool,
     workspace_hidden_to_tray: AtomicBool,
+    #[cfg(feature = "tauri-shell")]
+    close_prompt_lock: std::sync::Mutex<()>,
 }
 
 impl TrayRuntimeState {
@@ -72,6 +82,22 @@ impl TrayRuntimeState {
         let seq = self.close_seq.load(Ordering::SeqCst);
         let prev = self.close_ack.fetch_max(seq, Ordering::SeqCst);
         prev.max(seq)
+    }
+
+    /// Acknowledges an active close confirmation prompt when `expected_seq` is either `None`
+    /// or matches the active `close_seq`, returning `(ack_seq, matched_active_prompt)`.
+    pub fn ack_close_prompt_for_seq(&self, expected_seq: Option<u64>) -> (u64, bool) {
+        if self.is_quitting() || !self.is_prompt_active() {
+            return (self.close_ack.load(Ordering::SeqCst), false);
+        }
+        let current_seq = self.close_seq.load(Ordering::SeqCst);
+        if let Some(req_seq) = expected_seq {
+            if req_seq != current_seq {
+                return (self.close_ack.load(Ordering::SeqCst), false);
+            }
+        }
+        let prev = self.close_ack.fetch_max(current_seq, Ordering::SeqCst);
+        (prev.max(current_seq), true)
     }
 
     /// Returns `true` when the timeout fallback for `seq` should safely minimize to tray because
@@ -122,6 +148,35 @@ impl TrayRuntimeState {
 
     pub fn is_prompt_active(&self) -> bool {
         self.prompt_active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_compact_close_prompt_active(&self) -> bool {
+        self.compact_close_prompt_active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_compact_close_prompt_active(&self, active: bool) -> bool {
+        if !active {
+            self.compact_close_prompt_revealed
+                .store(false, Ordering::SeqCst);
+        }
+        self.compact_close_prompt_active
+            .swap(active, Ordering::SeqCst)
+    }
+
+    pub fn is_compact_close_prompt_revealed(&self) -> bool {
+        self.compact_close_prompt_revealed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_compact_close_prompt_revealed(&self, revealed: bool) -> bool {
+        self.compact_close_prompt_revealed
+            .swap(revealed, Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "tauri-shell")]
+    pub(crate) fn lock_close_prompt(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.close_prompt_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn set_workspace_hidden_to_tray(&self, hidden: bool) {
@@ -411,20 +466,314 @@ pub fn refresh_system_tray_menu<R: tauri::Runtime>(
 }
 
 #[cfg(feature = "tauri-shell")]
-fn focus_settings_window_for_runtime<R: tauri::Runtime>(
+pub(crate) const SETTINGS_WINDOW_WIDTH: f64 = 1080.0;
+#[cfg(feature = "tauri-shell")]
+pub(crate) const SETTINGS_WINDOW_HEIGHT: f64 = 760.0;
+#[cfg(feature = "tauri-shell")]
+pub(crate) const SETTINGS_WINDOW_MIN_WIDTH: f64 = 880.0;
+#[cfg(feature = "tauri-shell")]
+pub(crate) const SETTINGS_WINDOW_MIN_HEIGHT: f64 = 600.0;
+#[cfg(feature = "tauri-shell")]
+pub(crate) const CLOSE_PROMPT_WINDOW_WIDTH: f64 = 460.0;
+#[cfg(feature = "tauri-shell")]
+pub(crate) const CLOSE_PROMPT_WINDOW_HEIGHT: f64 = 244.0;
+
+#[cfg(feature = "tauri-shell")]
+fn compute_centered_position_over_workspace<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-) -> Option<tauri::WebviewWindow<R>> {
+) -> Option<tauri::PhysicalPosition<i32>> {
     use tauri::Manager;
-    let window = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL)?;
+
+    let workspace_win = app.get_webview_window(crate::WORKSPACE_WINDOW_LABEL)?;
+    if workspace_win.is_minimized().unwrap_or(false) || !workspace_win.is_visible().unwrap_or(true)
+    {
+        return None;
+    }
+    let ws_pos = workspace_win.outer_position().ok()?;
+    let ws_size = workspace_win.outer_size().ok()?;
+    let scale = workspace_win.scale_factor().ok()?;
+    // Guard against Windows minimized off-screen coordinates (-32000, -32000) and degenerate sizes.
+    if ws_pos.x <= -30_000
+        || ws_pos.y <= -30_000
+        || ws_size.width == 0
+        || ws_size.height == 0
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return None;
+    }
+    let dlg_w = (CLOSE_PROMPT_WINDOW_WIDTH * scale).round() as i32;
+    let dlg_h = (CLOSE_PROMPT_WINDOW_HEIGHT * scale).round() as i32;
+    if dlg_w <= 0 || dlg_h <= 0 {
+        return None;
+    }
+    let mut x = ws_pos
+        .x
+        .saturating_add(((ws_size.width as i32) - dlg_w) / 2);
+    let mut y = ws_pos
+        .y
+        .saturating_add(((ws_size.height as i32) - dlg_h) / 2);
+    if let Ok(Some(monitor)) = workspace_win.current_monitor() {
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let max_x = mon_pos
+            .x
+            .saturating_add((mon_size.width as i32).saturating_sub(dlg_w));
+        let max_y = mon_pos
+            .y
+            .saturating_add((mon_size.height as i32).saturating_sub(dlg_h));
+        if max_x >= mon_pos.x {
+            x = x.clamp(mon_pos.x, max_x);
+        }
+        if max_y >= mon_pos.y {
+            y = y.clamp(mon_pos.y, max_y);
+        }
+    }
+    Some(tauri::PhysicalPosition::new(x, y))
+}
+
+#[cfg(feature = "tauri-shell")]
+fn configure_compact_close_prompt_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    settings_win: &tauri::WebviewWindow<R>,
+) {
+    // Disable resizability BEFORE removing decorations so wry/tao does not attach and
+    // immediately detach Windows undecorated-resize subclass hooks. Move onto workspace's
+    // monitor before applying logical size so mixed-DPI monitors compute the target scale factor,
+    // and defer `set_skip_taskbar(true)` until AFTER `show()` so Win32 `ITaskbarList::DeleteTab`
+    // operates on the shown HWND.
+    let _ = settings_win.set_resizable(false);
+    let _ = settings_win.set_decorations(false);
+    let _ = settings_win.set_always_on_top(true);
+    let target_pos = compute_centered_position_over_workspace(app);
+    if let Some(pos) = target_pos {
+        let _ = settings_win.set_position(tauri::Position::Physical(pos));
+    }
+    // Lower min_size BEFORE shrinking size so Win32 WM_GETMINMAXINFO does not clamp to 880x600.
+    let _ = settings_win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+        CLOSE_PROMPT_WINDOW_WIDTH,
+        CLOSE_PROMPT_WINDOW_HEIGHT,
+    ))));
+    let _ = settings_win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        CLOSE_PROMPT_WINDOW_WIDTH,
+        CLOSE_PROMPT_WINDOW_HEIGHT,
+    )));
+    let _ = settings_win.set_shadow(true);
+    if let Some(pos) = target_pos {
+        let _ = settings_win.set_position(tauri::Position::Physical(pos));
+    } else {
+        let _ = settings_win.center();
+    }
+}
+
+#[cfg(feature = "tauri-shell")]
+fn restore_settings_window_chrome<R: tauri::Runtime>(settings_win: &tauri::WebviewWindow<R>) {
+    // Never call `set_skip_taskbar(false)` here because callers often invoke this after `hide()`:
+    // on Windows `tao`, `set_skip_taskbar(false)` calls `ITaskbarList::AddTab(hwnd)`, which creates
+    // a ghost taskbar icon for a hidden window. `focus_settings_window_for_runtime_with_event`
+    // restores `set_skip_taskbar(false)` only after `show()`.
+    let _ = settings_win.set_always_on_top(false);
+    let _ = settings_win.set_decorations(true);
+    let _ = settings_win.set_resizable(true);
+    let _ = settings_win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize::new(
+        SETTINGS_WINDOW_MIN_WIDTH,
+        SETTINGS_WINDOW_MIN_HEIGHT,
+    ))));
+    let _ = settings_win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+        SETTINGS_WINDOW_WIDTH,
+        SETTINGS_WINDOW_HEIGHT,
+    )));
+    let _ = settings_win.center();
+}
+
+#[cfg(feature = "tauri-shell")]
+fn emit_close_dismissed_to_main<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Emitter;
+    let _ = app.emit_to(crate::SETTINGS_WINDOW_LABEL, TRAY_EVENT_CLOSE_DISMISSED, ());
+}
+
+#[cfg(feature = "tauri-shell")]
+fn restore_settings_window_chrome_if_compact<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    settings_win: Option<&tauri::WebviewWindow<R>>,
+) -> bool {
+    use tauri::Manager;
+    let was_compact = app
+        .try_state::<TrayRuntimeState>()
+        .map(|state| state.set_compact_close_prompt_active(false))
+        .unwrap_or(false);
+    if was_compact {
+        if let Some(window) = settings_win {
+            restore_settings_window_chrome(window);
+        }
+    }
+    was_compact
+}
+
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn focus_settings_window_for_runtime_with_event<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    emit_open_event: bool,
+) -> Option<tauri::WebviewWindow<R>> {
+    use tauri::{Emitter, Manager};
+    let (window, had_prompt, was_compact) = {
+        let tray_state = app.try_state::<TrayRuntimeState>();
+        let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+        let had_prompt = tray_state
+            .as_ref()
+            .and_then(|state| state.finish_close_prompt())
+            .is_some();
+        let Some(window) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) else {
+            let _ = restore_settings_window_chrome_if_compact(app, None);
+            return None;
+        };
+        let was_compact = tray_state
+            .as_ref()
+            .map(|state| state.set_compact_close_prompt_active(false))
+            .unwrap_or(false);
+        if was_compact {
+            // Hide before expanding from 460x244 to 1080x760 so the standalone close dialog
+            // is never visibly stretched across the full Settings viewport.
+            let _ = window.hide();
+            restore_settings_window_chrome(&window);
+        }
+        (window, had_prompt, was_compact)
+    };
+
+    if had_prompt || was_compact {
+        emit_close_dismissed_to_main(app);
+        if emit_open_event {
+            let _ = app.emit_to(crate::SETTINGS_WINDOW_LABEL, TRAY_EVENT_OPEN_SETTINGS, ());
+        }
+    }
     let _ = window.unminimize();
     let _ = window.show();
+    let _ = window.set_skip_taskbar(false);
     let _ = window.set_focus();
     Some(window)
 }
 
 #[cfg(feature = "tauri-shell")]
+pub(crate) fn focus_settings_window_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<tauri::WebviewWindow<R>> {
+    focus_settings_window_for_runtime_with_event(app, true)
+}
+
+#[cfg(feature = "tauri-shell")]
 fn focus_settings_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     focus_settings_window_for_runtime(app)
+}
+
+/// Dismisses any active compact standalone close prompt cleanly (hiding `"main"`, restoring
+/// standard Settings chrome, disarming fallback timers, and notifying `"main"` via
+/// [`TRAY_EVENT_CLOSE_DISMISSED`]) without changing `"workspace"` focus.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn dismiss_compact_close_prompt_if_active_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> bool {
+    use tauri::Manager;
+    let dismissed = {
+        let tray_state = app.try_state::<TrayRuntimeState>();
+        let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+        let is_compact = tray_state
+            .as_ref()
+            .map(|s| s.is_compact_close_prompt_active())
+            .unwrap_or(false);
+        if !is_compact {
+            return false;
+        }
+        if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+            let _ = settings_win.hide();
+            let _ = restore_settings_window_chrome_if_compact(app, Some(&settings_win));
+        } else {
+            let _ = restore_settings_window_chrome_if_compact(app, None);
+        }
+        if let Some(state) = tray_state.as_ref() {
+            let _ = state.finish_close_prompt();
+        }
+        true
+    };
+    if dismissed {
+        emit_close_dismissed_to_main(app);
+    }
+    dismissed
+}
+
+/// Clears compact close-prompt state when `"main"` is being rebuilt after a WebView crash so
+/// recovery does not re-show a freshly booted `1080x760` Settings window while `TrayRuntimeState`
+/// still marks compact prompt mode active.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn clear_compact_close_prompt_for_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> bool {
+    use tauri::Manager;
+    let Some(tray_state) = app.try_state::<TrayRuntimeState>() else {
+        return false;
+    };
+    let _lock = tray_state.lock_close_prompt();
+    let was_compact = tray_state.set_compact_close_prompt_active(false);
+    if was_compact {
+        let _ = tray_state.finish_close_prompt();
+    }
+    was_compact
+}
+
+/// Hides the local `"main"` settings window (e.g. on OS titlebar close or Alt+F4), disarms any
+/// active close prompt, restores standard Settings chrome when dismissing a compact prompt, and
+/// emits [`TRAY_EVENT_CLOSE_DISMISSED`] strictly to `"main"`.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn dismiss_settings_window_for_runtime<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    let should_notify = {
+        let tray_state = app.try_state::<TrayRuntimeState>();
+        let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+        let was_compact =
+            if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+                let _ = settings_win.hide();
+                restore_settings_window_chrome_if_compact(app, Some(&settings_win))
+            } else {
+                restore_settings_window_chrome_if_compact(app, None)
+            };
+        let had_prompt = tray_state
+            .as_ref()
+            .and_then(|state| state.finish_close_prompt())
+            .is_some();
+        was_compact || had_prompt
+    };
+    if should_notify {
+        emit_close_dismissed_to_main(app);
+    }
+}
+
+/// Records the frontend acknowledgement for an active close confirmation prompt. When `"main"`
+/// was prepared in compact standalone dialog mode (because Settings was previously hidden), this
+/// atomically verifies `expected_seq` and reveals/focuses the compact dialog under
+/// `close_prompt_lock` ONLY after React has committed the dialog-only DOM, preventing both
+/// Settings flashes and concurrent timeout/dismissal TOCTOU races.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn ack_close_prompt_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    expected_seq: Option<u64>,
+) -> u64 {
+    use tauri::Manager;
+    let Some(tray_state) = app.try_state::<TrayRuntimeState>() else {
+        return 0;
+    };
+    let _lock = tray_state.lock_close_prompt();
+    let (seq, matched) = tray_state.ack_close_prompt_for_seq(expected_seq);
+    if matched && tray_state.is_compact_close_prompt_active() && !tray_state.is_quitting() {
+        if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+            let _ = tray_state.set_compact_close_prompt_revealed(true);
+            let _ = settings_win.unminimize();
+            let _ = settings_win.show();
+            // Call `set_skip_taskbar(true)` AFTER `show()` so Windows `ITaskbarList::DeleteTab`
+            // removes the taskbar button created by `ShowWindow(SW_SHOW)`.
+            let _ = settings_win.set_skip_taskbar(true);
+            let _ = settings_win.set_focus();
+        }
+    }
+    seq
 }
 
 #[cfg(feature = "tauri-shell")]
@@ -442,6 +791,14 @@ pub(crate) fn exit_app<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) 
     if let Some(state) = app.try_state::<TrayRuntimeState>() {
         if state.mark_quitting() {
             return;
+        }
+        let _lock = state.lock_close_prompt();
+        if state.is_compact_close_prompt_active() || state.is_prompt_active() {
+            if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+                let _ = settings_win.hide();
+            }
+            let _ = state.set_compact_close_prompt_active(false);
+            let _ = state.finish_close_prompt();
         }
     }
     app.exit(code);
@@ -471,16 +828,32 @@ pub(crate) fn hide_workspace_to_tray_for_runtime<R: tauri::Runtime>(
     }
 
     if hide_settings_if_prompt_only {
-        let prompt_settings_was_visible = app
-            .try_state::<TrayRuntimeState>()
-            .and_then(|state| state.finish_close_prompt());
-        let should_hide_settings =
-            matches!(prompt_settings_was_visible, Some(false)) || !workspace_exists;
-        if should_hide_settings {
-            if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
-                let _ = settings_win.hide();
+        let should_notify = {
+            let tray_state = app.try_state::<TrayRuntimeState>();
+            let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+            let prompt_settings_was_visible = tray_state
+                .as_ref()
+                .and_then(|state| state.finish_close_prompt());
+            let should_hide_settings =
+                matches!(prompt_settings_was_visible, Some(false)) || !workspace_exists;
+            let mut was_compact = false;
+            if should_hide_settings {
+                if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+                    let _ = settings_win.hide();
+                    was_compact =
+                        restore_settings_window_chrome_if_compact(app, Some(&settings_win));
+                } else {
+                    was_compact = restore_settings_window_chrome_if_compact(app, None);
+                }
             }
+            prompt_settings_was_visible.is_some() || was_compact
+        };
+        if should_notify {
+            emit_close_dismissed_to_main(app);
         }
+    } else {
+        // Never leave a standalone compact close dialog floating after workspace is hidden to tray.
+        let _ = dismiss_compact_close_prompt_if_active_for_runtime(app);
     }
 
     let locale = app
@@ -490,25 +863,39 @@ pub(crate) fn hide_workspace_to_tray_for_runtime<R: tauri::Runtime>(
     let _ = refresh_system_tray_menu(app, locale, false);
 }
 
-/// Cancels an active close confirmation prompt, hiding `"main"` again when it was opened solely
-/// to present the confirmation dialog and returning focus to the active workspace window.
-/// Strictly a no-op when no close prompt is active.
+/// Cancels an active close confirmation prompt, hiding `"main"` again (and restoring standard
+/// Settings window chrome) when it was opened solely to present the standalone confirmation
+/// dialog, notifying `"main"` via [`TRAY_EVENT_CLOSE_DISMISSED`], and returning focus to the
+/// active workspace window. Strictly a no-op when no close prompt is active.
 #[cfg(feature = "tauri-shell")]
 pub(crate) fn cancel_close_prompt_for_runtime<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Manager;
 
-    let Some(settings_was_visible) = app
-        .try_state::<TrayRuntimeState>()
-        .and_then(|state| state.finish_close_prompt())
-    else {
-        return;
+    let settings_was_visible = {
+        let tray_state = app.try_state::<TrayRuntimeState>();
+        let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+        let Some(settings_was_visible) = tray_state
+            .as_ref()
+            .and_then(|state| state.finish_close_prompt())
+        else {
+            return;
+        };
+
+        if !settings_was_visible {
+            if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+                let _ = settings_win.hide();
+                let _ = restore_settings_window_chrome_if_compact(app, Some(&settings_win));
+            } else {
+                let _ = restore_settings_window_chrome_if_compact(app, None);
+            }
+        }
+        settings_was_visible
     };
+
+    emit_close_dismissed_to_main(app);
 
     if !settings_was_visible {
         if let Some(workspace_win) = app.get_webview_window(crate::WORKSPACE_WINDOW_LABEL) {
-            if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
-                let _ = settings_win.hide();
-            }
             let _ = workspace_win.unminimize();
             let _ = workspace_win.show();
             let _ = workspace_win.set_focus();
@@ -516,32 +903,89 @@ pub(crate) fn cancel_close_prompt_for_runtime<R: tauri::Runtime>(app: &tauri::Ap
     }
 }
 
-/// Shows/focuses the local `"main"` settings window, emits [`TRAY_EVENT_CLOSE_REQUESTED`] to it
-/// exclusively via `app.emit_to(SETTINGS_WINDOW_LABEL, ...)` (never broadcasting to the remote
-/// workspace webview), and starts the timeout fallback so an unacknowledged close request safely
-/// minimizes to tray instead of losing running work.
+/// Prepares the local `"main"` window for the close confirmation prompt, emits
+/// [`TRAY_EVENT_CLOSE_REQUESTED`] to it exclusively via `app.emit_to(SETTINGS_WINDOW_LABEL, ...)`
+/// (never broadcasting to the remote workspace webview), and starts the timeout fallback so an
+/// unacknowledged close request safely minimizes to tray instead of losing running work.
+///
+/// When the Settings window was previously hidden (`settings_was_visible == false`), `"main"` is
+/// resized into compact borderless standalone dialog chrome *while still hidden* and is shown only
+/// once the frontend commits the dialog-only view and calls `ack_close_window_request`. When
+/// Settings was already open (`settings_was_visible == true`), the existing Settings window is
+/// focused and presents the confirmation dialog as a modal overlay.
 #[cfg(feature = "tauri-shell")]
 pub(crate) fn request_close_confirmation_for_runtime<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     ack_timeout: std::time::Duration,
 ) -> u64 {
+    use tauri::Manager;
+
+    let is_compact = app
+        .try_state::<TrayRuntimeState>()
+        .map(|state| state.is_compact_close_prompt_active())
+        .unwrap_or(false);
+    let settings_was_visible = !is_compact
+        && app
+            .get_webview_window(crate::SETTINGS_WINDOW_LABEL)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+
+    request_close_confirmation_with_visibility_for_runtime(app, settings_was_visible, ack_timeout)
+}
+
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn request_close_confirmation_with_visibility_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    settings_was_visible: bool,
+    ack_timeout: std::time::Duration,
+) -> u64 {
     use tauri::{Emitter, Manager};
 
-    let settings_was_visible = app
-        .get_webview_window(crate::SETTINGS_WINDOW_LABEL)
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
+    let (seq, payload, should_emit) = {
+        let tray_state = app.try_state::<TrayRuntimeState>();
+        let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+        let settings_win = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL);
 
-    let (seq, effective_settings_was_visible) = app
-        .try_state::<TrayRuntimeState>()
-        .map(|state| state.begin_close_prompt(settings_was_visible))
-        .unwrap_or((1, settings_was_visible));
+        let (seq, effective_settings_was_visible) = tray_state
+            .as_ref()
+            .map(|state| state.begin_close_prompt(settings_was_visible))
+            .unwrap_or((1, settings_was_visible));
 
-    let payload = ClosePromptRequestPayload {
-        seq,
-        settings_was_visible: effective_settings_was_visible,
+        let payload = ClosePromptRequestPayload {
+            seq,
+            settings_was_visible: effective_settings_was_visible,
+        };
+        let should_emit = if let Some(settings_win) = settings_win {
+            if effective_settings_was_visible {
+                let _ = settings_win.unminimize();
+                let _ = settings_win.show();
+                let _ = settings_win.set_skip_taskbar(false);
+                let _ = settings_win.set_focus();
+            } else {
+                let (was_compact, already_revealed) = tray_state
+                    .as_ref()
+                    .map(|state| {
+                        let was = state.set_compact_close_prompt_active(true);
+                        let revealed = state.is_compact_close_prompt_revealed();
+                        (was, revealed)
+                    })
+                    .unwrap_or((false, false));
+                if !was_compact {
+                    configure_compact_close_prompt_window(app, &settings_win);
+                } else if already_revealed {
+                    let _ = settings_win.unminimize();
+                    let _ = settings_win.show();
+                    let _ = settings_win.set_skip_taskbar(true);
+                    let _ = settings_win.set_focus();
+                }
+            }
+            true
+        } else {
+            false
+        };
+        (seq, payload, should_emit)
     };
-    if focus_settings_window_for_runtime(app).is_some() {
+    if should_emit {
         let _ = app.emit_to(
             crate::SETTINGS_WINDOW_LABEL,
             TRAY_EVENT_CLOSE_REQUESTED,
@@ -581,6 +1025,7 @@ fn show_or_reopen_workspace_window(app: &tauri::AppHandle) {
         .unwrap_or_default();
 
     if let Some(workspace_win) = app.get_webview_window(WORKSPACE_WINDOW_LABEL) {
+        let _ = dismiss_compact_close_prompt_if_active_for_runtime(app);
         let _ = workspace_win.unminimize();
         let _ = workspace_win.show();
         let _ = workspace_win.set_focus();
@@ -711,7 +1156,10 @@ fn handle_native_tray_action(app: &tauri::AppHandle, action: TrayAction) {
             });
         }
         TrayDispatchPlan::FocusMainWindowAndEmitEvent { event_name } => {
-            if focus_settings_window(app).is_some() {
+            // `focus_settings_window_for_runtime_with_event(app, false)` restores Settings chrome
+            // and emits `TRAY_EVENT_CLOSE_DISMISSED` if a compact prompt was active, avoiding a
+            // duplicate `TRAY_EVENT_OPEN_SETTINGS` emit before `event_name` is delivered below.
+            if focus_settings_window_for_runtime_with_event(app, false).is_some() {
                 let _ = app.emit_to(crate::SETTINGS_WINDOW_LABEL, &event_name, ());
             }
         }
@@ -947,5 +1395,27 @@ mod tests {
         assert!(state.mark_quitting());
         assert!(state.is_quitting());
         assert!(!state.should_fallback_minimize(seq4));
+
+        // Compact standalone close-prompt chrome state toggles atomically and defaults to false.
+        assert!(!state.is_compact_close_prompt_active());
+        assert!(!state.is_compact_close_prompt_revealed());
+        assert!(!state.set_compact_close_prompt_active(true));
+        assert!(state.is_compact_close_prompt_active());
+        assert!(!state.set_compact_close_prompt_revealed(true));
+        assert!(state.is_compact_close_prompt_revealed());
+        assert!(state.set_compact_close_prompt_active(false));
+        assert!(!state.is_compact_close_prompt_active());
+        assert!(!state.is_compact_close_prompt_revealed());
+
+        // Sequenced ack rejects stale sequences and inactive prompts.
+        let fresh = TrayRuntimeState::default();
+        assert_eq!(fresh.ack_close_prompt_for_seq(Some(1)), (0, false));
+        let (s1, _) = fresh.begin_close_prompt(false);
+        let (s2, _) = fresh.begin_close_prompt(false);
+        assert_eq!((s1, s2), (1, 2));
+        assert_eq!(fresh.ack_close_prompt_for_seq(Some(1)), (0, false));
+        assert_eq!(fresh.ack_close_prompt_for_seq(Some(2)), (2, true));
+        assert_eq!(fresh.finish_close_prompt(), Some(false));
+        assert_eq!(fresh.ack_close_prompt_for_seq(Some(2)), (2, false));
     }
 }

@@ -433,11 +433,7 @@ pub mod shell {
     /// Brings the local settings window forward once per newly announced version so the user
     /// can confirm (or ignore) the install there.
     fn announce_update<R: Runtime>(app: &AppHandle<R>) {
-        if let Some(settings) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
-            let _ = settings.unminimize();
-            let _ = settings.show();
-            let _ = settings.set_focus();
-        }
+        let _ = crate::tray::focus_settings_window_for_runtime(app);
         let _ = app.emit_to(SETTINGS_WINDOW_LABEL, UPDATER_AVAILABLE_EVENT, ());
     }
 

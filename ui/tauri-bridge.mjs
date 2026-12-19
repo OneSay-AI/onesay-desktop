@@ -203,6 +203,7 @@ export function attachTrayEventListeners(
     onCheckStatus,
     onOpenSettings,
     onCloseRequested,
+    onCloseDismissed,
     onUpdaterState,
     onUpdaterAvailable,
     onComputerUseCardOpened,
@@ -291,6 +292,7 @@ export function attachTrayEventListeners(
   register(TRAY_EVENT_NAMES.CHECK_STATUS, onCheckStatus);
   register(TRAY_EVENT_NAMES.OPEN_SETTINGS, onOpenSettings);
   register(TRAY_EVENT_NAMES.CLOSE_REQUESTED, onCloseRequested);
+  register(TRAY_EVENT_NAMES.CLOSE_DISMISSED, onCloseDismissed);
   register(UPDATER_EVENT_NAMES.STATE, onUpdaterState);
   register(UPDATER_EVENT_NAMES.AVAILABLE, onUpdaterAvailable);
   register(COMPUTER_USE_EVENT_NAMES.CARD_OPENED, onComputerUseCardOpened);

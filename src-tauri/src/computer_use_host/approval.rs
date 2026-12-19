@@ -350,11 +350,7 @@ impl<R: tauri::Runtime> GatePrompt<'_, R> {
             approvals.set_action_running(false);
             (request, decision)
         };
-        if let Some(window) = self.app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        let _ = crate::tray::focus_settings_window_for_runtime(&self.app);
         if let Err(error) = self.app.emit_to(
             crate::SETTINGS_WINDOW_LABEL,
             CARD_OPENED_EVENT,
