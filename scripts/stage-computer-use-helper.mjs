@@ -8,10 +8,10 @@
 // `tauri build`, so an unstaged installer cannot be produced.
 //
 // Usage (from the repository or export root): node scripts/stage-computer-use-helper.mjs [--target <rust triple>] [--offline]
-// On other platforms it does nothing: the helper ships on Windows only for now.
+// On other platforms it checks its arguments (an unknown one exits 2) and stages nothing: the helper ships on Windows only for now.
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -60,15 +60,17 @@ export function parseStageArgs(argv) {
   return { ok: true, triple, offline, cargoArgs };
 }
 
-function main(argv) {
-  if (process.platform !== "win32") {
-    console.log(`stage-computer-use-helper: nothing to stage on ${process.platform}`);
-    return 0;
-  }
+// DR-665 (desktop-specs-linux): the command line is read first, on every platform, so an unknown argument is refused (exit 2) off Windows
+// too; only then does a host other than Windows have nothing to stage. `platform` is injectable for the spec.
+export function main(argv, { platform = process.platform } = {}) {
   const parsed = parseStageArgs(argv);
   if (!parsed.ok) {
     console.error(parsed.error);
     return 2;
+  }
+  if (platform !== "win32") {
+    console.log(`stage-computer-use-helper: nothing to stage on ${platform}`);
+    return 0;
   }
   const { triple, cargoArgs: args } = parsed;
   const build = spawnSync("cargo", args, { cwd: TAURI_DIR, stdio: "inherit" });
@@ -89,6 +91,7 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// DR-580 r5: real paths on both sides, so a start through a symlink or a junction runs the command line instead of exiting 0 unseen.
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }

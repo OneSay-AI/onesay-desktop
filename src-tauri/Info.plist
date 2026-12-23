@@ -4,6 +4,8 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>OneSay Desktop uses the microphone for voice conversations with your agents in the OneSay Agent Workspace.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>OneSay Desktop saves the files you download from your OneSay Agent Workspace into your Downloads folder.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

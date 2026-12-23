@@ -2,18 +2,18 @@
 
 Lightweight (<25 MB) cross-platform Tauri v2 + Rust desktop companion for OneSay.
 
-Current release: `v0.1.0-preview.5` (bundle version `0.1.0`)
+Current release: `v0.2.0` (bundle version `0.2.0`)
 
-## Public Preview Downloads & SHA-256 Verification
+## Downloads & SHA-256 Verification
 
 Official installers, updater archives, minisign signatures (`.sig`), flat `latest.json`, `release-assets.json`, and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/OneSay-AI/onesay-desktop/releases).
 
 | Platform | Target | Canonical Release Assets |
 | --- | --- | --- |
-| Windows (x86_64) | `windows-x86_64` | `OneSay.Desktop_0.1.0_x64-setup.exe`, `OneSay.Desktop_0.1.0_x64-setup.exe.sig`, `OneSay.Desktop_0.1.0_x64_en-US.msi` |
-| macOS (Apple Silicon) | `darwin-aarch64` | `OneSay.Desktop_0.1.0_aarch64.dmg`, `OneSay.Desktop_0.1.0_darwin-aarch64.app.tar.gz`, `OneSay.Desktop_0.1.0_darwin-aarch64.app.tar.gz.sig` |
-| macOS (Intel x86_64) | `darwin-x86_64` | `OneSay.Desktop_0.1.0_x64.dmg`, `OneSay.Desktop_0.1.0_darwin-x64.app.tar.gz`, `OneSay.Desktop_0.1.0_darwin-x64.app.tar.gz.sig` |
-| Linux (x86_64) | `linux-x86_64` | `OneSay.Desktop_0.1.0_amd64.AppImage`, `OneSay.Desktop_0.1.0_amd64.AppImage.sig`, `OneSay.Desktop_0.1.0_amd64.deb` |
+| Windows (x86_64) | `windows-x86_64` | `OneSay.Desktop_0.2.0_x64-setup.exe`, `OneSay.Desktop_0.2.0_x64-setup.exe.sig`, `OneSay.Desktop_0.2.0_x64_en-US.msi` |
+| macOS (Apple Silicon) | `darwin-aarch64` | `OneSay.Desktop_0.2.0_aarch64.dmg`, `OneSay.Desktop_0.2.0_darwin-aarch64.app.tar.gz`, `OneSay.Desktop_0.2.0_darwin-aarch64.app.tar.gz.sig` |
+| macOS (Intel x86_64) | `darwin-x86_64` | `OneSay.Desktop_0.2.0_x64.dmg`, `OneSay.Desktop_0.2.0_darwin-x64.app.tar.gz`, `OneSay.Desktop_0.2.0_darwin-x64.app.tar.gz.sig` |
+| Linux (x86_64) | `linux-x86_64` | Not in this release: the stable Linux build comes later; the public preview `v0.1.0-preview.5` keeps its AppImage and deb |
 
 ### Verify Checksums (`SHA256SUMS.txt`)
 
@@ -23,36 +23,31 @@ Download your platform installer together with `SHA256SUMS.txt` from the same re
   ```bash
   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
   ```
-- **Linux:**
-  ```bash
-  sha256sum --ignore-missing -c SHA256SUMS.txt
-  ```
 - **Windows (PowerShell):**
   ```powershell
-  Get-FileHash -Algorithm SHA256 .\OneSay.Desktop_0.1.0_x64-setup.exe
+  Get-FileHash -Algorithm SHA256 .\OneSay.Desktop_0.2.0_x64-setup.exe
   # Compare the lowercase hash against the matching line in SHA256SUMS.txt
   ```
 
-## Public Preview Unsigned Installer Notes
+## Installer Signatures
 
-Public Preview builds (`v*-preview.*`) are distributed prior to OS store / Developer ID / Authenticode notarization while signing all automatic updates with the OneSay minisign updater key.
+Stable releases are signed for each operating system, and every automatic update is also signed with the OneSay minisign updater key.
 
-- **macOS (Apple Silicon & Intel):**
-  1. Open `OneSay.Desktop_0.1.0_aarch64.dmg` (Apple Silicon) or `OneSay.Desktop_0.1.0_x64.dmg` (Intel) and drag **OneSay Desktop** into `/Applications`.
-  2. On first launch, if macOS Gatekeeper warns about an unidentified developer, open **System Settings -> Privacy & Security** and click **Open Anyway**, or right-click **OneSay Desktop** in Applications and choose **Open**.
-  3. Alternatively, after verifying `SHA256SUMS.txt`, remove the quarantine attribute in Terminal:
-     ```bash
-     xattr -dr com.apple.quarantine "/Applications/OneSay Desktop.app"
-     ```
-- **Windows:**
-  1. Verify `OneSay.Desktop_0.1.0_x64-setup.exe` (or `OneSay.Desktop_0.1.0_x64_en-US.msi`) against `SHA256SUMS.txt`.
-  2. If Microsoft Defender SmartScreen shows "Windows protected your PC" on an unsigned preview installer, click **More info** -> **Run anyway**.
+- **Windows:** both installers (`OneSay.Desktop_0.2.0_x64-setup.exe` and `OneSay.Desktop_0.2.0_x64_en-US.msi`) carry an Authenticode signature with a trusted timestamp. To check one in PowerShell (its status reads `Valid`):
+  ```powershell
+  Get-AuthenticodeSignature .\OneSay.Desktop_0.2.0_x64-setup.exe
+  ```
+- **macOS (Apple Silicon & Intel):** OneSay Desktop and its DMG are signed and notarized by Apple, so Gatekeeper opens them without a warning. Open `OneSay.Desktop_0.2.0_aarch64.dmg` (Apple Silicon) or `OneSay.Desktop_0.2.0_x64.dmg` (Intel) and drag **OneSay Desktop** into `/Applications`. To check a DMG in Terminal (it reports `source=Notarized Developer ID`):
+  ```bash
+  spctl -a -vv -t open --context context:primary-signature OneSay.Desktop_0.2.0_aarch64.dmg
+  ```
+- **Linux:** this release has no Linux build yet; the stable one comes later. The public preview `v0.1.0-preview.5` keeps its AppImage and deb, which are not code-signed: check them against that release's `SHA256SUMS.txt`.
 
 ## Automatic Updater Public Key Verification
 
 OneSay Desktop uses the stock Tauri v2 updater plugin (`tauri-plugin-updater`) with Ed25519 **minisign** signature verification:
 
-1. Each GitHub Release publishes a flat static updater manifest at `https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json` with `version: "0.1.0"`, full release tag notes, and detached `.sig` signatures for `windows-x86_64`, `darwin-aarch64`, `darwin-x86_64`, and `linux-x86_64`.
+1. Each GitHub Release publishes a flat static updater manifest at `https://github.com/OneSay-AI/onesay-desktop/releases/latest/download/latest.json` with `version: "0.2.0"`, full release tag notes, and detached `.sig` signatures for `windows-x86_64`, `darwin-aarch64`, and `darwin-x86_64`.
 2. Release builds embed only the public minisign verification key via `ONESAY_UPDATER_MINISIGN_PUBKEY` at build time; private signing keys are never stored in this repository.
 3. The desktop client refuses any update archive whose cryptographic signature does not verify against the embedded minisign public key or whose endpoint fails `EndpointGuard` HTTPS allowlist validation.
 4. The client runs the updater with `requireSignedVersion`: each signature's trusted comment records the version it was signed for (Tauri CLI 2.12.0 or later), and an update whose signed version differs from the `version` in `latest.json` is refused, so a modified manifest cannot downgrade to an older signed release. `scripts/build-release-manifest.mjs` refuses to publish a signature that is not signed for the release's bundle version.

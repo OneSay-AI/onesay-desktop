@@ -3,16 +3,27 @@
 //
 // Security & Release Governance:
 // - Never embeds or reads signing keys, certificates, or passwords from repository files.
-// - Signing credentials MUST be injected via external environment variables (APPLE_SIGNING_IDENTITY,
-//   TAURI_SIGNING_PRIVATE_KEY, ONESAY_UPDATER_MINISIGN_PUBKEY, WINDOWS_CERTIFICATE_THUMBPRINT /
-//   TAURI_WINDOWS_SIGN_COMMAND, etc.).
+// - Signing credentials MUST be injected via external environment variables (TAURI_SIGNING_PRIVATE_KEY,
+//   ONESAY_UPDATER_MINISIGN_PUBKEY, ONESAY_WINDOWS_SIGN_COMMAND, etc.).
+// - DR-576 r2: macOS is signed and notarized by EVSign's CLI on the macOS release host, so no APPLE_* variable is a release input (each
+//   is refused) and the signed-release overlay asks Tauri for an ad-hoc .app signature only (MACOS_AD_HOC_SIGNING_IDENTITY).
+// - DR-576: Tauri reads Windows signing only from
+//   its configuration (tauri-bundler 2.11.1 src/bundle/windows/sign.rs `sign_params`: `bundle.windows.signCommand`,
+//   `certificateThumbprint`, `digestAlgorithm`, `timestampUrl`, `tsp`; no environment variable but TAURI_WINDOWS_SIGNTOOL_PATH).
+//   So the signed-release overlay writes `bundle.windows.signCommand` from ONESAY_WINDOWS_SIGN_COMMAND (a JSON {cmd,args} object with one
+//   "%1"): EVSign's CLI through tools/desktop/release/evsign-sign.mjs is the only Windows signing method (r2b: the installed-certificate
+//   input ONESAY_WINDOWS_CERTIFICATE_THUMBPRINT + ONESAY_WINDOWS_TIMESTAMP_URL is retired, RETIRED_WINDOWS_CERTIFICATE_ENV_VARS). The
+//   names the earlier preflight accepted and Tauri never read (RETIRED_WINDOWS_SIGNING_ENV_VARS) are refused, so a release environment
+//   carrying one cannot pass as signed. A sign command
+//   never carries a credential: Tauri writes the NSIS uninstaller's sign command into installer.nsi (`uninstaller_sign_cmd`,
+//   tauri-bundler src/bundle/windows/nsis/mod.rs) and runs it with its arguments on the process command line.
 // - When signing env vars are absent, packaging fails closed unless `--unsigned-dev` (non-distributable
 //   local/CI dev) or `--unsigned-preview` (public preview: enforces minisign updater keys & non-.invalid
 //   production regions while explicitly allowing omitted commercial OS code-signing certs) is passed.
 // - Upstream check: configures stock Tauri v2 bundler + minisign updater overlay; LiveKit untouched.
 // - Region/Production readiness: zero hardcoded regions, hosts, or private-environment endpoints.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -58,26 +69,178 @@ export const OPTIONAL_UPDATER_ENV_VARS = Object.freeze([
   "ONESAY_DESKTOP_EXTRA_ALLOWED_ORIGINS",
 ]);
 
+// DR-576 r2 (Owner, 2026-12-22, via main: "下载对应平台最新版命令行客户端，将 dmg 和 exe 一样调用签名即可 会自动进行公证"): EVSign's CLI
+// signs and notarizes the macOS .app and DMG on the macOS release host (tools/desktop/release/evsign-sign.mjs), so no Apple Developer ID
+// certificate or App Store Connect key is a release input. Tauri signs the .app ad-hoc only (bundle.macOS.signingIdentity "-": tauri-bundler
+// 2.11.1 macos/app.rs + tauri-macos-sign 2.5.0 keychain.rs run `codesign --force -s - --options runtime --entitlements <file>`, no
+// certificate, and skip notarization without credentials), so the hardened runtime and the entitlements are in the .app EVSign signs. Any
+// APPLE_* variable Tauri reads would make it sign or notarize with an Apple certificate itself, so each is refused.
+export const MACOS_AD_HOC_SIGNING_IDENTITY = "-";
+export const RETIRED_MACOS_SIGNING_ENV_VARS = Object.freeze([
+  "APPLE_SIGNING_IDENTITY",
+  "APPLE_CERTIFICATE",
+  "APPLE_CERTIFICATE_PASSWORD",
+  "APPLE_TEAM_ID",
+  "APPLE_PROVIDER_SHORT_NAME",
+  "APPLE_API_KEY",
+  "APPLE_API_ISSUER",
+  "APPLE_API_KEY_PATH",
+  "APPLE_ID",
+  "APPLE_PASSWORD",
+]);
+
 export const REQUIRED_SIGNING_ENV_BY_TARGET = Object.freeze({
   macos: Object.freeze({
-    required: Object.freeze(["APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID"]),
-    notarizationAlternatives: Object.freeze([
-      Object.freeze(["APPLE_API_KEY", "APPLE_API_ISSUER", "APPLE_API_KEY_PATH"]),
-      Object.freeze(["APPLE_ID", "APPLE_PASSWORD"]),
-    ]),
+    required: Object.freeze([]),
+    retired: RETIRED_MACOS_SIGNING_ENV_VARS,
   }),
   windows: Object.freeze({
-    signingAlternatives: Object.freeze([
-      Object.freeze(["WINDOWS_CERTIFICATE_THUMBPRINT"]),
-      Object.freeze(["TAURI_WINDOWS_SIGN_COMMAND"]),
-      Object.freeze(["WINDOWS_SIGNING_CERT_PATH", "WINDOWS_SIGNING_CERT_PASSWORD"]),
-    ]),
+    signingAlternatives: Object.freeze([Object.freeze(["ONESAY_WINDOWS_SIGN_COMMAND"])]),
   }),
   linux: Object.freeze({
     required: Object.freeze([]),
     optional: Object.freeze(["GPG_KEY_ID"]),
   }),
 });
+
+// DR-576: the OneSay inputs the signed-release overlay turns into Tauri's `bundle.windows` (the only place Tauri reads Windows signing).
+export const WINDOWS_SIGN_COMMAND_ENV = "ONESAY_WINDOWS_SIGN_COMMAND";
+// Names the earlier preflight accepted although Tauri never reads them; the value is the replacement (null: no Tauri equivalent, signtool
+// /f + /p would put the PFX password on the sign command).
+export const RETIRED_WINDOWS_SIGNING_ENV_VARS = Object.freeze({
+  TAURI_WINDOWS_SIGN_COMMAND: WINDOWS_SIGN_COMMAND_ENV,
+  WINDOWS_CERTIFICATE_THUMBPRINT: WINDOWS_SIGN_COMMAND_ENV,
+  WINDOWS_SIGNING_CERT_PATH: null,
+  WINDOWS_SIGNING_CERT_PASSWORD: null,
+});
+// r2b (review dr576-r2 P3; main's decision, 2026-12-22, adopted under the unattended directive: the Owner ordered EVSign's CLI as the
+// signing method): the installed-certificate input r1 offered (Tauri's certificateThumbprint + timestampUrl) names one fixed certificate,
+// which EVSign's rotation retires, so it is no Windows signing input; each name is refused while it is present.
+export const RETIRED_WINDOWS_CERTIFICATE_ENV_VARS = Object.freeze(["ONESAY_WINDOWS_CERTIFICATE_THUMBPRINT", "ONESAY_WINDOWS_TIMESTAMP_URL"]);
+
+const WINDOWS_SIGN_PLACEHOLDER = "%1";
+const WINDOWS_SIGN_TEXT_MAX = 1024;
+const WINDOWS_SIGN_ARGS_MAX = 32;
+// eslint-disable-next-line no-control-regex
+const WINDOWS_SIGN_CONTROL_RE = /[\u0000-\u001f\u007f\u2028\u2029]/u;
+// A credential on a sign command: a credential flag (its value follows or is attached), a licence UUID, or an inline name=value or header.
+const WINDOWS_SIGN_CREDENTIAL_FLAG_RE =
+  /^(?:--?|\/)(?:key|password|passwd|pass|pwd|p|token|secret|api-?key|access-?key|x-key|f|pfx)(?:[=:].*)?$/iu;
+const WINDOWS_SIGN_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
+const WINDOWS_SIGN_INLINE_SECRET_RE =
+  /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|x-key|licen[cs]e[_-]?key)\s*[=:]/iu;
+
+function windowsSignTextError(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) return `${label} must be a non-empty string`;
+  if (value.length > WINDOWS_SIGN_TEXT_MAX) return `${label} exceeds ${WINDOWS_SIGN_TEXT_MAX} characters`;
+  if (WINDOWS_SIGN_CONTROL_RE.test(value)) return `${label} contains a control or line separator character`;
+  return null;
+}
+
+function windowsSignCredentialError(value, label) {
+  if (WINDOWS_SIGN_CREDENTIAL_FLAG_RE.test(value) || WINDOWS_SIGN_UUID_RE.test(value) || WINDOWS_SIGN_INLINE_SECRET_RE.test(value)) {
+    return (
+      `${label} looks like a credential (a key, password, token, licence number or PFX flag): Tauri writes the Windows sign command ` +
+      "into the NSIS installer script (installer.nsi, uninstaller_sign_cmd) and runs it with its arguments on the process command line, " +
+      "so the signing tool must read its credential from a file or store by itself, never from the sign command"
+    );
+  }
+  return null;
+}
+
+/**
+ * Validates a Tauri custom Windows sign command (`bundle.windows.signCommand`, object notation): `cmd` plus `args` with exactly one
+ * argument equal to "%1" (Tauri replaces only an argument that is exactly "%1": tauri-bundler src/bundle/windows/sign.rs
+ * `sign_command_custom`), no control characters and no credential. Errors name the offending part, never its value.
+ */
+export function validateWindowsSignCommand(command) {
+  const errors = [];
+  if (command === null || typeof command !== "object" || Array.isArray(command)) {
+    return { ok: false, errors: ["the Windows sign command must be a JSON object {\"cmd\": \"...\", \"args\": [\"...\", \"%1\"]}"] };
+  }
+  const keys = Object.keys(command).sort();
+  if (keys.join(",") !== "args,cmd") {
+    errors.push("the Windows sign command must have exactly the keys cmd and args");
+  }
+  const cmdError = windowsSignTextError(command.cmd, "the Windows sign command's cmd");
+  if (cmdError) errors.push(cmdError);
+  else {
+    const credential = windowsSignCredentialError(command.cmd, "the Windows sign command's cmd");
+    if (credential) errors.push(credential);
+  }
+  if (!Array.isArray(command.args) || command.args.length === 0 || command.args.length > WINDOWS_SIGN_ARGS_MAX) {
+    errors.push(`the Windows sign command's args must be an array of 1-${WINDOWS_SIGN_ARGS_MAX} strings`);
+  } else {
+    let placeholders = 0;
+    command.args.forEach((arg, index) => {
+      const label = `the Windows sign command's argument ${index}`;
+      const textError = windowsSignTextError(arg, label);
+      if (textError) {
+        errors.push(textError);
+        return;
+      }
+      if (arg === WINDOWS_SIGN_PLACEHOLDER) {
+        placeholders += 1;
+        return;
+      }
+      if (arg.includes(WINDOWS_SIGN_PLACEHOLDER)) {
+        errors.push(`${label} embeds %1 inside a longer argument; Tauri replaces only an argument that is exactly %1`);
+        return;
+      }
+      const credential = windowsSignCredentialError(arg, label);
+      if (credential) errors.push(credential);
+    });
+    if (placeholders !== 1) {
+      errors.push(`the Windows sign command's args must contain the file placeholder %1 exactly once (found ${placeholders})`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * Resolves the Windows signing input into Tauri's `bundle.windows` block: ONESAY_WINDOWS_SIGN_COMMAND (a JSON object), the sign command
+ * of EVSign's CLI wrapper, the only Windows signing method (r2b). Returns { config, errors, retired }; never echoes a value.
+ */
+export function resolveWindowsSigningConfig(env = process.env) {
+  const errors = [];
+  const retired = Object.keys(RETIRED_WINDOWS_SIGNING_ENV_VARS).filter((name) => envIsSet(env, name));
+  for (const name of retired) {
+    const replacement = RETIRED_WINDOWS_SIGNING_ENV_VARS[name];
+    errors.push(
+      `${name} is set, but Tauri never reads it (Windows signing comes only from bundle.windows in the Tauri configuration): ` +
+        (replacement
+          ? `use ${replacement} instead, which the signed-release overlay writes into bundle.windows`
+          : `there is no Tauri equivalent; sign through ${WINDOWS_SIGN_COMMAND_ENV} with a tool that reads its certificate itself`),
+    );
+  }
+  // r2b (P3): a present certificate input is refused, whatever its value; its value is never repeated.
+  const retiredCertificate = RETIRED_WINDOWS_CERTIFICATE_ENV_VARS.filter((name) => envIsPresent(env, name));
+  for (const name of retiredCertificate) {
+    errors.push(
+      `${name} is set, but Windows is signed only by EVSign's CLI through ${WINDOWS_SIGN_COMMAND_ENV} ` +
+        "(tools/desktop/release/evsign-sign.mjs): an installed certificate's thumbprint names one certificate, which EVSign's rotation " +
+        "retires; unset it",
+    );
+  }
+  retired.push(...retiredCertificate);
+  let config = null;
+  if (envIsSet(env, WINDOWS_SIGN_COMMAND_ENV)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(env[WINDOWS_SIGN_COMMAND_ENV]);
+    } catch {
+      parsed = undefined;
+      errors.push(`${WINDOWS_SIGN_COMMAND_ENV} must be a JSON object {"cmd": "...", "args": ["...", "%1"]}`);
+    }
+    if (parsed !== undefined) {
+      const verdict = validateWindowsSignCommand(parsed);
+      if (verdict.ok) config = { signCommand: { cmd: parsed.cmd, args: [...parsed.args] } };
+      else errors.push(...verdict.errors.map((e) => `${WINDOWS_SIGN_COMMAND_ENV}: ${e}`));
+    }
+  }
+  if (retired.length > 0) config = null;
+  return { config, errors, retired };
+}
 
 export function normalizeTargetPlatform(rawTarget, hostPlatform = process.platform) {
   if (!rawTarget || rawTarget === "auto") {
@@ -95,6 +258,11 @@ export function normalizeTargetPlatform(rawTarget, hostPlatform = process.platfo
 
 function envIsSet(env, name) {
   return typeof env?.[name] === "string" && env[name].trim().length > 0;
+}
+
+// r2b: present at all, whatever the value (Tauri's std::env::var_os treats an empty variable as set).
+function envIsPresent(env, name) {
+  return typeof env?.[name] === "string";
 }
 
 /**
@@ -118,21 +286,14 @@ export function inspectSigningEnvironment(target, env = process.env) {
 
   for (const platform of targets) {
     if (platform === "macos") {
-      for (const name of REQUIRED_SIGNING_ENV_BY_TARGET.macos.required) {
-        const present = envIsSet(env, name);
-        status[name] = present ? "SET" : "MISSING";
-        if (!present) missingOsSigning.push(name);
-      }
-      const altGroups = REQUIRED_SIGNING_ENV_BY_TARGET.macos.notarizationAlternatives;
-      for (const group of altGroups) {
-        for (const name of group) {
-          status[name] = envIsSet(env, name) ? "SET" : "MISSING";
-        }
-      }
-      const hasNotarization = altGroups.some((group) => group.every((name) => envIsSet(env, name)));
-      if (!hasNotarization) {
+      // DR-576 r2: EVSign signs and notarizes macOS; an APPLE_* variable would make Tauri do it with an Apple certificate. r2b (review
+      // NIT 11): Tauri reads them with var_os, so a present one counts, empty or blank too.
+      const retired = RETIRED_MACOS_SIGNING_ENV_VARS.filter((name) => envIsPresent(env, name));
+      for (const name of retired) status[name] = "RETIRED";
+      if (retired.length > 0) {
         missingOsSigning.push(
-          "macOS notarization credentials: set (APPLE_API_KEY + APPLE_API_ISSUER + APPLE_API_KEY_PATH) or (APPLE_ID + APPLE_PASSWORD)",
+          `macOS is signed and notarized by EVSign's CLI on the macOS release host (tools/desktop/release/evsign-sign.mjs), and Tauri ` +
+            `signs the .app ad-hoc only: unset ${retired.join(", ")}, which would make Tauri sign or notarize with an Apple certificate itself`,
         );
       }
     } else if (platform === "windows") {
@@ -142,11 +303,19 @@ export function inspectSigningEnvironment(target, env = process.env) {
           status[name] = envIsSet(env, name) ? "SET" : "MISSING";
         }
       }
-      const hasWindowsSigning = altGroups.some((group) => group.every((name) => envIsSet(env, name)));
-      if (!hasWindowsSigning) {
-        missingOsSigning.push(
-          "Windows Authenticode credentials: set WINDOWS_CERTIFICATE_THUMBPRINT, TAURI_WINDOWS_SIGN_COMMAND, or (WINDOWS_SIGNING_CERT_PATH + WINDOWS_SIGNING_CERT_PASSWORD)",
-        );
+      // DR-576: readiness is a Windows signing block Tauri will read, not merely a set variable.
+      const windowsSigning = resolveWindowsSigningConfig(env);
+      for (const name of windowsSigning.retired) status[name] = "RETIRED";
+      if (windowsSigning.config === null) {
+        if (windowsSigning.errors.length > 0) {
+          if (status[WINDOWS_SIGN_COMMAND_ENV] === "SET") status[WINDOWS_SIGN_COMMAND_ENV] = "INVALID";
+          missingOsSigning.push(...windowsSigning.errors);
+        } else {
+          missingOsSigning.push(
+            `Windows Authenticode signing: set ${WINDOWS_SIGN_COMMAND_ENV} (EVSign's sign command, a JSON {cmd,args} with one %1: ` +
+              "node tools/desktop/release/evsign-sign.mjs --print-sign-command)",
+          );
+        }
       }
     } else if (platform === "linux") {
       for (const name of REQUIRED_SIGNING_ENV_BY_TARGET.linux.optional) {
@@ -319,11 +488,36 @@ export function validateCatalogUpdaterUrl(rawUpdater, { allowedSuffixes = [], up
   });
 }
 
+// DR-578 (Owner decision 2026-12-22 D-M1): the macOS build is distributed with Developer ID (hardened runtime, notarized), not through
+// the Mac App Store, and runs without the App Sandbox: the stock tauri-plugin-updater replaces the app bundle in /Applications in place,
+// which a sandboxed process cannot do. Its entitlements hold only hardened-runtime resource entitlements from this list (each with the
+// reason it is needed); App Sandbox-only keys (files.*, network.*) mean nothing without the sandbox and are refused with the rest.
+export const MAC_ALLOWED_ENTITLEMENTS = Object.freeze({
+  "com.apple.security.device.audio-input": "the microphone for voice conversations (hardened runtime resource access)",
+});
+// Info.plist privacy reasons the non-sandboxed app needs: the microphone prompt, and the one-time prompt macOS shows when the app first
+// writes a workspace download into ~/Downloads (a sandboxed build had the downloads entitlement instead).
+const MAC_REQUIRED_USAGE_DESCRIPTIONS = Object.freeze(["NSMicrophoneUsageDescription", "NSDownloadsFolderUsageDescription"]);
+
 /**
- * Checks the macOS microphone prerequisites of the bundle: `bundle.macOS.infoPlist` names a file
- * inside `src-tauri/` whose `NSMicrophoneUsageDescription` is a non-empty string (without it macOS
- * refuses microphone access), and the hardened-runtime entitlements grant
- * `com.apple.security.device.audio-input`.
+ * Reads the boolean keys of a flat property list dictionary (`<key>name</key><true/>` or `<false/>`) in order; a key with any other
+ * value type is reported as null.
+ */
+export function parsePlistBooleanKeys(plistXml) {
+  const keys = new Map();
+  const re = /<key>\s*([^<]+?)\s*<\/key>\s*(<true\s*\/>|<false\s*\/>|<[a-z]+)/gu;
+  for (const match of String(plistXml ?? "").matchAll(re)) {
+    const value = match[2].startsWith("<true") ? true : match[2].startsWith("<false") ? false : null;
+    keys.set(match[1], value);
+  }
+  return keys;
+}
+
+/**
+ * Checks the macOS privacy and entitlement prerequisites of the bundle: `bundle.macOS.infoPlist` names a file inside `src-tauri/` whose
+ * `NSMicrophoneUsageDescription` and `NSDownloadsFolderUsageDescription` are non-empty strings (without the first macOS refuses
+ * microphone access), and the hardened-runtime entitlements grant `com.apple.security.device.audio-input`, enable no App Sandbox and
+ * hold nothing outside MAC_ALLOWED_ENTITLEMENTS (DR-578).
  */
 export function inspectMacMicrophoneUsage(desktopRoot, tauriConf) {
   const errors = [];
@@ -349,19 +543,37 @@ export function inspectMacMicrophoneUsage(desktopRoot, tauriConf) {
   const macOS = tauriConf?.bundle?.macOS ?? {};
   const infoPlist = readInsideTauriDir(macOS.infoPlist, "infoPlist");
   if (infoPlist !== null) {
-    const usage = /<key>\s*NSMicrophoneUsageDescription\s*<\/key>\s*<string>([^<]*)<\/string>/u.exec(infoPlist);
-    if (!usage || !usage[1].trim()) {
-      errors.push(
-        "src-tauri Info.plist must declare a non-empty NSMicrophoneUsageDescription (macOS refuses microphone access without it)",
-      );
+    for (const key of MAC_REQUIRED_USAGE_DESCRIPTIONS) {
+      const usage = new RegExp(`<key>\\s*${key}\\s*</key>\\s*<string>([^<]*)</string>`, "u").exec(infoPlist);
+      if (!usage || !usage[1].trim()) {
+        errors.push(
+          key === "NSMicrophoneUsageDescription"
+            ? "src-tauri Info.plist must declare a non-empty NSMicrophoneUsageDescription (macOS refuses microphone access without it)"
+            : "src-tauri Info.plist must declare a non-empty NSDownloadsFolderUsageDescription (the reason macOS shows when the non-sandboxed app first saves a download into ~/Downloads)",
+        );
+      }
     }
   }
   const entitlements = readInsideTauriDir(macOS.entitlements, "entitlements");
-  if (
-    entitlements !== null &&
-    !/<key>\s*com\.apple\.security\.device\.audio-input\s*<\/key>\s*<true\s*\/>/u.test(entitlements)
-  ) {
-    errors.push("macOS entitlements must grant com.apple.security.device.audio-input under the hardened runtime");
+  if (entitlements !== null) {
+    const keys = parsePlistBooleanKeys(entitlements);
+    if (keys.get("com.apple.security.device.audio-input") !== true) {
+      errors.push("macOS entitlements must grant com.apple.security.device.audio-input under the hardened runtime");
+    }
+    if (keys.has("com.apple.security.app-sandbox")) {
+      errors.push(
+        "macOS entitlements must not enable the App Sandbox (com.apple.security.app-sandbox): the Developer ID build updates itself " +
+          "with the stock Tauri updater, which replaces the app bundle in /Applications in place, and a sandboxed app cannot (DR-578)",
+      );
+    }
+    for (const key of keys.keys()) {
+      if (key !== "com.apple.security.app-sandbox" && !Object.hasOwn(MAC_ALLOWED_ENTITLEMENTS, key)) {
+        errors.push(
+          `macOS entitlement ${key} is not in MAC_ALLOWED_ENTITLEMENTS: add it there with the reason the hardened-runtime build needs ` +
+            "it (App Sandbox-only keys mean nothing without the sandbox)",
+        );
+      }
+    }
   }
   return { ok: errors.length === 0, errors };
 }
@@ -863,6 +1075,8 @@ export function buildTauriOverlayConfig({
   updaterPubkey = "",
   extraCspOrigins = [],
   baseCsp = "",
+  windowsSigning = null,
+  macosAdHoc = false,
 }) {
   const overlay = {
     bundle: {
@@ -876,6 +1090,32 @@ export function buildTauriOverlayConfig({
         : { pubkey: updaterPubkey.trim(), endpoints: [...updaterEndpoints], requireSignedVersion: true },
     },
   };
+
+  // DR-576: the Windows signing block Tauri reads (bundle.windows is merged into tauri.conf.json's by `tauri build --config`).
+  if (windowsSigning !== null && windowsSigning !== undefined) {
+    if (unsignedDev || unsignedPreview) {
+      throw new Error("buildTauriOverlayConfig: a Windows signing block is written only for a signed release, never in an unsigned mode");
+    }
+    // r2b (P3): EVSign's sign command is the only Windows signing block; a certificate thumbprint block is refused.
+    if (windowsSigning.signCommand === undefined) {
+      throw new Error("buildTauriOverlayConfig: the Windows signing block must be EVSign's sign command (signCommand); a certificate thumbprint is no signing input");
+    }
+    const verdict = validateWindowsSignCommand(windowsSigning.signCommand);
+    if (!verdict.ok || Object.keys(windowsSigning).length !== 1) {
+      throw new Error(`buildTauriOverlayConfig rejected the Windows sign command: ${verdict.errors.join("; ") || "unexpected keys"}`);
+    }
+    overlay.bundle.windows = {
+      signCommand: { cmd: windowsSigning.signCommand.cmd, args: [...windowsSigning.signCommand.args] },
+    };
+  }
+
+  // DR-576 r2: the ad-hoc .app signature (no certificate) that carries the hardened runtime and the entitlements into EVSign's signing.
+  if (macosAdHoc) {
+    if (unsignedDev || unsignedPreview) {
+      throw new Error("buildTauriOverlayConfig: the macOS ad-hoc signing identity is written only for a signed release, never in an unsigned mode");
+    }
+    overlay.bundle.macOS = { signingIdentity: MACOS_AD_HOC_SIGNING_IDENTITY };
+  }
 
   if (unsignedPreview) {
     overlay.plugins.onesayPreview = {
@@ -1172,6 +1412,12 @@ export function evaluatePackagingPreflight({
     );
   }
 
+  // DR-576: a signed release for Windows writes the Windows signing block Tauri reads; without one the build would ship unsigned.
+  const signsWindows = !unsignedDev && !unsignedPreview && (resolvedTarget === "windows" || resolvedTarget === "all");
+  const windowsSigning = signsWindows ? resolveWindowsSigningConfig(env).config : null;
+  // DR-576 r2: a signed macOS release gets an ad-hoc .app signature from Tauri; EVSign signs and notarizes it on the macOS host.
+  const macosAdHoc = !unsignedDev && !unsignedPreview && (resolvedTarget === "macos" || resolvedTarget === "all");
+
   const overlay = buildTauriOverlayConfig({
     unsignedDev,
     unsignedPreview,
@@ -1179,6 +1425,8 @@ export function evaluatePackagingPreflight({
     updaterPubkey: unsignedDev ? "" : String(env?.ONESAY_UPDATER_MINISIGN_PUBKEY ?? ""),
     extraCspOrigins,
     baseCsp,
+    windowsSigning,
+    macosAdHoc,
   });
 
   return {
@@ -1244,7 +1492,8 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// DR-580 r5: real paths on both sides, so a start through a symlink or a junction runs the command line instead of exiting 0 unseen.
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
   let opts;
   try {
     opts = parseCliArgs(process.argv.slice(2));

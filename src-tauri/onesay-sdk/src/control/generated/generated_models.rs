@@ -1,4 +1,4 @@
-// Code generated from OneSay canonical specs (SHA-256: 9c61a10f7e416f55ba531180885985e4fa12a9cb907fe8fcde82a05b6931a778). DO NOT EDIT.
+// Code generated from OneSay canonical specs (SHA-256: 0067b8b1292d79efc28e3f91bf124d4b9f561ab0e0e425d8f4fc95c992e8532b). DO NOT EDIT.
 
 use std::collections::BTreeMap;
 use std::fmt;

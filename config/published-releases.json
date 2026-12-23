@@ -1,0 +1,41 @@
+{
+  "$comment": "DR-579: every public OneSay Desktop release, oldest first. A new release's numeric bundle version (tauri.conf.json, Cargo.toml, latest.json) must be greater than every bundle_version here, because an installed client offers an update only for a higher version. The publisher appends the release here when it publishes. The five previews before DR-579 share bundle 0.1.0 (the prerelease suffix is stripped from the bundle version), so none ever offered another an update; they are marked legacy_same_bundle_version. URLs and channels per region come from each environment's overlay, not from this file.",
+  "schema_version": 1,
+  "releases": [
+    {
+      "release_tag": "v0.1.0-preview.1",
+      "bundle_version": "0.1.0",
+      "channel": "preview",
+      "published_at": "2026-12-13T13:28:32Z",
+      "legacy_same_bundle_version": true
+    },
+    {
+      "release_tag": "v0.1.0-preview.2",
+      "bundle_version": "0.1.0",
+      "channel": "preview",
+      "published_at": "2026-12-13T18:20:01Z",
+      "legacy_same_bundle_version": true
+    },
+    {
+      "release_tag": "v0.1.0-preview.3",
+      "bundle_version": "0.1.0",
+      "channel": "preview",
+      "published_at": "2026-12-14T03:22:08Z",
+      "legacy_same_bundle_version": true
+    },
+    {
+      "release_tag": "v0.1.0-preview.4",
+      "bundle_version": "0.1.0",
+      "channel": "preview",
+      "published_at": "2026-12-19T14:28:45Z",
+      "legacy_same_bundle_version": true
+    },
+    {
+      "release_tag": "v0.1.0-preview.5",
+      "bundle_version": "0.1.0",
+      "channel": "preview",
+      "published_at": "2026-12-19T19:24:44Z",
+      "legacy_same_bundle_version": true
+    }
+  ]
+}

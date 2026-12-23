@@ -25,6 +25,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -928,7 +929,9 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
+// DR-580 r5a (found by tests/specs/desktop-tools-entry-through-links.test.mjs): real paths on both sides, so a start through a symlink
+// or a junction runs the command line instead of exiting 0 without building anything.
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(SCRIPT_PATH)) {
   if (process.argv[2] === "--internal-bundle-tsx") {
     const desktopRootArg = process.argv[3];
     const resultFileArg = process.argv[4];

@@ -1,6 +1,6 @@
 [package]
 name = "onesay-agent-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight (<25 MB) OneSay Desktop Tauri v2 companion with compliant Rust security gates"
 authors = ["OneSay"]
 license = "Apache-2.0"

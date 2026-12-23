@@ -1,11 +1,11 @@
-// Code generated from OneSay canonical specs (SHA-256: 9c61a10f7e416f55ba531180885985e4fa12a9cb907fe8fcde82a05b6931a778). DO NOT EDIT.
+// Code generated from OneSay canonical specs (SHA-256: 0067b8b1292d79efc28e3f91bf124d4b9f561ab0e0e425d8f4fc95c992e8532b). DO NOT EDIT.
 
 use std::fmt;
 use std::net::Ipv6Addr;
 
-pub const ONESAY_SPEC_SHA256: &str = "9c61a10f7e416f55ba531180885985e4fa12a9cb907fe8fcde82a05b6931a778";
+pub const ONESAY_SPEC_SHA256: &str = "0067b8b1292d79efc28e3f91bf124d4b9f561ab0e0e425d8f4fc95c992e8532b";
 pub const DEFAULT_PRODUCTION_BASE_URL: &str = "https://api.onesay.com";
-pub const CURRENT_CONTRACT_PROTOCOL: u32 = 8;
+pub const CURRENT_CONTRACT_PROTOCOL: u32 = 10;
 pub const SDK_CONTRACT_PROTOCOL: u32 = 5;
 pub const OPERATION_COUNT: usize = 359;
 pub const ERROR_CODE_COUNT: usize = 128;
@@ -14,7 +14,7 @@ pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
 pub const DELEGATION_ID_HEADER: &str = "OneSay-Delegation-Id";
 pub const REQUEST_ID_HEADER: &str = "X-OneSay-Request-ID";
 
-static SERVED_CONTRACT_PROTOCOLS: &[u32] = &[5, 6, 7, 8];
+static SERVED_CONTRACT_PROTOCOLS: &[u32] = &[5, 6, 7, 8, 9, 10];
 static FORBIDDEN_CLIENT_CREDENTIAL_PREFIXES: &[&str] = &["osp_dev_", "osp_stg_", "osp_test_", "osp_live_"];
 
 pub fn served_contract_protocols() -> &'static [u32] {
@@ -260,7 +260,9 @@ static CONTRACT_PROTOCOLS: &[ContractProtocolSpec] = &[
     ContractProtocolSpec { version: 6, digest: "a4c96fea09f5a2f0b9dd7587208f2d85a7c51db65a6b53a283a3960d8460c24b", served: true },
     ContractProtocolSpec { version: 7, digest: "24a36dbdc049996010ac0bfe5a209967d9f23dc7f7915a7f979363eb9f1fedd5", served: true },
     ContractProtocolSpec { version: 8, digest: "4f49b0e27f0fd7c3e158ea8b64a6b3225de862aed4745483342ffbc789b60227", served: true },
-    ContractProtocolSpec { version: 9, digest: "d2bd7f222d5bf98468c4a02c6802a85e4b1695964ab0052af34eb08314c223e5", served: false },
+    ContractProtocolSpec { version: 9, digest: "7aafc612011dbf95ff651fcc81d7dd503045184d02ed2342c75f7d4fc177285b", served: true },
+    ContractProtocolSpec { version: 10, digest: "b3f1e7772a569b71650ce0c1c1486f4eb34395c8e16430a05ead76a56cd62432", served: true },
+    ContractProtocolSpec { version: 11, digest: "fc4b74b9e81c491308aed3c25abab7abc3a025b086b4020b590796005fc9290e", served: false },
 ];
 
 pub fn contract_protocols() -> &'static [ContractProtocolSpec] {
@@ -1310,7 +1312,7 @@ static OPERATIONS: &[OperationSpec] = &[
         auth: OneSayAuthMode::Bearer,
         idempotency: OneSayIdempotencyMode::None,
         minimum_protocol: 9,
-        admits_registry_digest: true,
+        admits_registry_digest: false,
         is_device_principal: true,
         has_request_body: false,
         path_params: &[],
@@ -2965,7 +2967,7 @@ static OPERATIONS: &[OperationSpec] = &[
         has_request_body: false,
         path_params: &["generation_id"],
         query_params: &[],
-        summary: "Read a Plush Xibao avatar job of the signed-in user",
+        summary: "Read a Plush Hebo avatar job of the signed-in user",
     },
     OperationSpec {
         id: OneSayOperationId::GetOrganization,
@@ -3035,7 +3037,7 @@ static OPERATIONS: &[OperationSpec] = &[
         auth: OneSayAuthMode::Bearer,
         idempotency: OneSayIdempotencyMode::None,
         minimum_protocol: 3,
-        admits_registry_digest: true,
+        admits_registry_digest: false,
         is_device_principal: true,
         has_request_body: false,
         path_params: &["device_id"],
@@ -5695,7 +5697,7 @@ static OPERATIONS: &[OperationSpec] = &[
         has_request_body: true,
         path_params: &[],
         query_params: &[],
-        summary: "Start making a new Plush Xibao avatar",
+        summary: "Start making a new Plush Hebo avatar",
     },
     OperationSpec {
         id: OneSayOperationId::StartRuntimeRunStream,
@@ -6416,7 +6418,6 @@ static PROTOCOL_DECLARATION_OPERATIONS: &[OneSayOperationId] = &[
     OneSayOperationId::ClearAgentDefinitionBrainSecret,
     OneSayOperationId::ClearWorkspaceSettingsSecurityBlockedHistory,
     OneSayOperationId::CompleteMerchantOrder,
-    OneSayOperationId::ConnectDesktopDevice,
     OneSayOperationId::CreateAgentDefinition,
     OneSayOperationId::CreateBillingCheckout,
     OneSayOperationId::CreateCallSummary,
@@ -6480,7 +6481,6 @@ static PROTOCOL_DECLARATION_OPERATIONS: &[OneSayOperationId] = &[
     OneSayOperationId::GetOrganizationAgentProfile,
     OneSayOperationId::GetOrganizationDeviceConfiguration,
     OneSayOperationId::GetOrganizationSubscription,
-    OneSayOperationId::GetOwnDeviceConfiguration,
     OneSayOperationId::GetPayOrder,
     OneSayOperationId::GetProjectAgentProfile,
     OneSayOperationId::GetProjectDeviceConfiguration,

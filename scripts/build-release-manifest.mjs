@@ -2,8 +2,7 @@
 // Deterministic 4-OS release checksum, Tauri v2 updater manifest (`latest.json`), and
 // normalized asset catalog (`release-assets.json`) builder for OneSay Desktop.
 //
-// Zero external dependencies (pure Node built-ins) so this script runs cleanly
-// in local builds and GitHub Actions release workflows.
+// Zero external dependencies (pure Node built-ins) so this script runs as it is on every release host and in the public export.
 //
 // Version contract:
 // - Git Tag / GitHub Release carry the full SemVer release identifier (e.g. `v0.1.0-preview.1`).
@@ -12,11 +11,13 @@
 //   and installed clients compare identically against `latest.json` without update loops.
 // - `latest.json.notes` carries the full release tag (`OneSay Desktop Public Preview v0.1.0-preview.1`),
 //   and `release-assets.json` records `release_tag`, `display_version`, and `bundle_version`.
+// - OS signing gate (DR-576): a stable release needs `--os-signature-receipts <dir>` with a matching
+//   verify-os-signatures.mjs receipt per OS-signed platform; `release-assets.json.os_signing` records the result.
 // - Repository and release base URL are fully parameterized; zero hardcoded regions, hosts,
 //   credentials, or private environment endpoints.
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -65,6 +66,128 @@ export const GENERATED_MANIFEST_FILES = Object.freeze([
 
 const GENERATED_MANIFEST_SET = new Set(GENERATED_MANIFEST_FILES);
 
+// DR-576 (desktop OS signing gate): a stable release is built only from artifacts whose OS code signatures were verified on their own
+// platform by tools/desktop/verify-os-signatures.mjs (signtool + Get-AuthenticodeSignature on Windows; codesign, spctl and stapler on
+// macOS). Each verification writes one receipt per platform (`<platform>.os-signature-receipt.json`) naming every OS-signed artifact's
+// SHA-256 and the checks that passed; --os-signature-receipts <dir> hands them to this tool, which refuses a stable (non-prerelease)
+// release without a matching receipt for every OS-signed platform it publishes, and checks any receipts given for a preview.
+export const OS_SIGNATURE_RECEIPT_KIND = "onesay-desktop-os-signature-receipt";
+export const OS_SIGNATURE_RECEIPT_SUFFIX = ".os-signature-receipt.json";
+export const OS_SIGNED_PLATFORMS = Object.freeze(["windows-x86_64", "darwin-aarch64", "darwin-x86_64"]);
+// DR-576 r2: no check names an expected signer (EVSign's certificates rotate); each receipt file records its signer, which is never compared.
+const AUTHENTICODE_CHECKS = Object.freeze(["signtool-verify", "authenticode-valid", "authenticode-timestamp", "authenticode-code-signing"]);
+export const REQUIRED_OS_SIGNATURE_CHECKS = Object.freeze({
+  nsis: AUTHENTICODE_CHECKS,
+  msi: AUTHENTICODE_CHECKS,
+  // The DMG's own .app, read-only mounted, gets the updater .app's checks.
+  dmg: Object.freeze(["codesign-verify", "spctl-open-notarized", "stapler-validate", "dmg-app-codesign-entitlements"]),
+  "app-tar-gz": Object.freeze([
+    "codesign-verify-deep",
+    "codesign-hardened-runtime",
+    "codesign-entitlements",
+    "spctl-exec-notarized",
+    "stapler-validate",
+  ]),
+});
+const RECEIPT_MAX_BYTES = 256 * 1024;
+
+export function osSignatureReceiptFileName(platform) {
+  if (!OS_SIGNED_PLATFORMS.includes(platform)) {
+    throw new Error(`no OS code signature receipt exists for platform '${platform}' (OS-signed: ${OS_SIGNED_PLATFORMS.join(", ")})`);
+  }
+  return `${platform}${OS_SIGNATURE_RECEIPT_SUFFIX}`;
+}
+
+/**
+ * Reads `<platform>.os-signature-receipt.json` files from a real directory (no symlinks, no other files).
+ * Returns a Map platform -> { receipt, sha256, filename }.
+ */
+export function readOsSignatureReceipts(receiptsDir) {
+  const rootDir = resolve(receiptsDir);
+  const rootStat = lstatIfExists(rootDir);
+  if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`--os-signature-receipts must be a real directory (not a symlink): ${rootDir}`);
+  }
+  const receipts = new Map();
+  for (const entryName of readdirSync(rootDir).sort(asciiCompare)) {
+    const fullPath = join(rootDir, entryName);
+    const info = lstatSync(fullPath);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error(`OS signature receipts directory holds a non-regular entry: ${entryName}`);
+    }
+    if (!entryName.endsWith(OS_SIGNATURE_RECEIPT_SUFFIX)) {
+      throw new Error(`OS signature receipts directory holds an unexpected file: ${entryName}`);
+    }
+    const platform = entryName.slice(0, -OS_SIGNATURE_RECEIPT_SUFFIX.length);
+    if (!OS_SIGNED_PLATFORMS.includes(platform)) {
+      throw new Error(`OS signature receipt for an unknown platform: ${entryName}`);
+    }
+    if (info.size === 0 || info.size > RECEIPT_MAX_BYTES) {
+      throw new Error(`OS signature receipt ${entryName} must be 1..${RECEIPT_MAX_BYTES} bytes`);
+    }
+    const bytes = readFileSync(fullPath);
+    let receipt;
+    try {
+      receipt = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      throw new Error(`OS signature receipt ${entryName} is not valid JSON`);
+    }
+    receipts.set(platform, { receipt, sha256: sha256Hex(bytes), filename: entryName });
+  }
+  return receipts;
+}
+
+/**
+ * Checks one platform's receipt against that platform's OS-signed artifacts of this release (every non-signature artifact): the same
+ * bundle version, every artifact covered with its exact SHA-256 and size, every required check of its kind passed, no other file.
+ */
+export function assertOsSignatureReceipt(receipt, { platform, bundleVersion, items }) {
+  const label = `OS signature receipt for '${platform}'`;
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) throw new Error(`${label} must be a JSON object`);
+  if (receipt.schema_version !== 1) throw new Error(`${label} has an unsupported schema_version`);
+  if (receipt.kind !== OS_SIGNATURE_RECEIPT_KIND) throw new Error(`${label} has kind ${JSON.stringify(receipt.kind)}, not ${OS_SIGNATURE_RECEIPT_KIND}`);
+  if (receipt.platform !== platform) throw new Error(`${label} names platform ${JSON.stringify(receipt.platform)}`);
+  if (receipt.bundle_version !== bundleVersion) {
+    throw new Error(`${label} was verified for bundle_version ${JSON.stringify(receipt.bundle_version)}, not ${bundleVersion}`);
+  }
+  if (typeof receipt.verified_at !== "string" || Number.isNaN(Date.parse(receipt.verified_at))) {
+    throw new Error(`${label} has no valid verified_at`);
+  }
+  if (!Array.isArray(receipt.files)) throw new Error(`${label} has no files list`);
+  const byName = new Map();
+  const signers = new Set();
+  for (const entry of receipt.files) {
+    if (!entry || typeof entry.filename !== "string" || byName.has(entry.filename)) {
+      throw new Error(`${label} has a malformed or duplicate file entry`);
+    }
+    // The signer is recorded, never a pass condition (DR-576 r2): it may be absent or empty, but when present it is text.
+    if (entry.signer !== undefined && typeof entry.signer !== "string") {
+      throw new Error(`${label}: ${entry.filename} records a signer that is not text`);
+    }
+    if (typeof entry.signer === "string" && entry.signer.trim()) signers.add(entry.signer.trim());
+    byName.set(entry.filename, entry);
+  }
+  const expected = new Set();
+  for (const item of items) {
+    expected.add(item.filename);
+    const required = REQUIRED_OS_SIGNATURE_CHECKS[item.kind];
+    if (!required) throw new Error(`${label}: no OS signature check is defined for artifact kind '${item.kind}' (${item.filename})`);
+    const entry = byName.get(item.filename);
+    if (!entry) throw new Error(`${label}: ${item.filename} is not covered by the receipt`);
+    if (entry.kind !== item.kind) throw new Error(`${label}: ${item.filename} is recorded as kind ${JSON.stringify(entry.kind)}`);
+    if (entry.sha256 !== item.sha256 || entry.size_bytes !== item.sizeBytes) {
+      throw new Error(`${label}: ${item.filename} sha256/size differ from the verified artifact (re-verify the published bytes)`);
+    }
+    const checks = Array.isArray(entry.checks) ? entry.checks : [];
+    const missing = required.filter((check) => !checks.includes(check));
+    if (missing.length > 0) throw new Error(`${label}: ${item.filename} lacks the passed check(s) ${missing.join(", ")}`);
+  }
+  for (const name of byName.keys()) {
+    if (!expected.has(name)) throw new Error(`${label}: ${name} is not part of this release (a stale receipt)`);
+  }
+  return { signers: [...signers].sort(asciiCompare), verified_at: receipt.verified_at };
+}
+
 const SEMVER_PATTERN =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/u;
 
@@ -72,6 +195,7 @@ const RELEASE_TAG_PATTERN =
   /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/u;
 
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
+const SOURCE_SHA_PATTERN = /^[0-9a-f]{40}$/u;
 const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/u;
 const LEGACY_DOMAIN_LABEL = "onesay";
@@ -114,6 +238,170 @@ export function isPrereleaseVersion(versionOrTag) {
   const match = SEMVER_PATTERN.exec(raw);
   if (!match) return false;
   return Boolean(match[4]);
+}
+
+// DR-579 (desktop-version-must-increase; Owner decision 2026-12-22 D-V1): an installed client offers an update only for a higher numeric
+// bundle version, and the bundle version strips the prerelease suffix, so every public release needs a new, higher X.Y.Z. The ledger
+// (apps/agent-desktop/config/published-releases.json; config/published-releases.json in the public export) lists every public release,
+// oldest first; the five previews before DR-579 share 0.1.0 and are marked legacy_same_bundle_version.
+const PUBLISHED_RELEASE_KEYS = new Set(["release_tag", "bundle_version", "channel", "published_at", "legacy_same_bundle_version"]);
+const LEGACY_SAME_BUNDLE_BEFORE = "2026-12-22T00:00:00Z";
+const ISO_UTC_SECONDS_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u;
+const PUBLISHED_LEDGER_MAX_BYTES = 1024 * 1024;
+
+/** Compares two numeric X.Y.Z bundle versions (numerically, not lexically): negative, 0 or positive. */
+export function compareBundleVersions(a, b) {
+  const pa = extractBundleVersion(a).split(".").map(Number);
+  const pb = extractBundleVersion(b).split(".").map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+/** Parses and checks the published-releases ledger text; returns its releases (oldest first). */
+export function parsePublishedReleases(jsonText, label = "published releases") {
+  let doc;
+  try {
+    doc = JSON.parse(String(jsonText));
+  } catch {
+    throw new Error(`${label}: not valid JSON`);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc) || doc.schema_version !== 1) {
+    throw new Error(`${label}: schema_version must be 1`);
+  }
+  if (!Array.isArray(doc.releases)) throw new Error(`${label}: releases must be an array`);
+  const seen = new Set();
+  let maxBundle = null;
+  let lastPublishedAt = null;
+  const releases = [];
+  for (const [index, release] of doc.releases.entries()) {
+    const where = `${label}: releases[${index}]`;
+    if (!release || typeof release !== "object" || Array.isArray(release)) throw new Error(`${where} must be an object`);
+    const unknown = Object.keys(release).find((key) => !PUBLISHED_RELEASE_KEYS.has(key));
+    if (unknown !== undefined) throw new Error(`${where} has unknown key ${JSON.stringify(unknown)}`);
+    const tag = release.release_tag;
+    if (typeof tag !== "string" || !RELEASE_TAG_PATTERN.test(tag)) throw new Error(`${where}.release_tag must look like vX.Y.Z[-pre]`);
+    if (seen.has(tag)) throw new Error(`${where}: ${tag} is listed twice`);
+    seen.add(tag);
+    if (release.bundle_version !== extractBundleVersion(tag.slice(1))) {
+      throw new Error(`${where}.bundle_version must be ${extractBundleVersion(tag.slice(1))} (the numeric part of ${tag})`);
+    }
+    const expectedChannel = isPrereleaseVersion(tag) ? "preview" : "stable";
+    if (release.channel !== expectedChannel) throw new Error(`${where}.channel must be ${expectedChannel} for ${tag}`);
+    if (typeof release.published_at !== "string" || !ISO_UTC_SECONDS_PATTERN.test(release.published_at) || Number.isNaN(Date.parse(release.published_at))) {
+      throw new Error(`${where}.published_at must be an ISO-8601 UTC time ending in Z`);
+    }
+    if (lastPublishedAt !== null && Date.parse(release.published_at) < Date.parse(lastPublishedAt)) {
+      throw new Error(`${where}: the ledger lists releases oldest first (${release.published_at} is before ${lastPublishedAt})`);
+    }
+    const legacy = release.legacy_same_bundle_version;
+    if (legacy !== undefined) {
+      if (legacy !== true || Date.parse(release.published_at) >= Date.parse(LEGACY_SAME_BUNDLE_BEFORE)) {
+        throw new Error(`${where}: legacy_same_bundle_version marks only the previews published before DR-579 (${LEGACY_SAME_BUNDLE_BEFORE})`);
+      }
+      if (maxBundle !== null && compareBundleVersions(release.bundle_version, maxBundle) !== 0) {
+        throw new Error(`${where}: a legacy entry repeats the previous bundle version ${maxBundle}`);
+      }
+    } else if (maxBundle !== null && compareBundleVersions(release.bundle_version, maxBundle) <= 0) {
+      throw new Error(`${where}: ${tag} (bundle ${release.bundle_version}) must be above every earlier bundle version (${maxBundle})`);
+    }
+    if (maxBundle === null || compareBundleVersions(release.bundle_version, maxBundle) > 0) maxBundle = release.bundle_version;
+    lastPublishedAt = release.published_at;
+    releases.push(Object.freeze({ ...release }));
+  }
+  return Object.freeze(releases);
+}
+
+export function readPublishedReleases(ledgerPath) {
+  const resolved = resolve(ledgerPath);
+  const info = lstatIfExists(resolved);
+  if (!info || info.isSymbolicLink() || !info.isFile()) throw new Error(`published releases ledger must be a regular file: ${resolved}`);
+  if (info.size === 0 || info.size > PUBLISHED_LEDGER_MAX_BYTES) throw new Error(`published releases ledger must be 1..${PUBLISHED_LEDGER_MAX_BYTES} bytes`);
+  return parsePublishedReleases(readFileSync(resolved, "utf8"), basename(resolved));
+}
+
+// DR-579: the ledger is kept by hand, so the release also reads GitHub's real list
+// (`gh release list -R <repo> --json tagName,isPrerelease,isDraft,publishedAt --limit 1000`, captured read-only right before
+// publishing) and refuses a ledger that differs from it.
+const PUBLISHED_LIVE_MAX_BYTES = 4 * 1024 * 1024;
+
+/** Parses the JSON array `gh release list --json tagName,isPrerelease,isDraft,publishedAt` prints. */
+export function parsePublishedLive(jsonText, label = "the live release list") {
+  let doc;
+  try {
+    doc = JSON.parse(String(jsonText));
+  } catch {
+    throw new Error(`${label}: not valid JSON`);
+  }
+  if (!Array.isArray(doc)) throw new Error(`${label}: must be the JSON array \`gh release list --json tagName,isPrerelease,isDraft,publishedAt\` prints`);
+  return Object.freeze(
+    doc.map((release, index) => {
+      if (!release || typeof release !== "object" || typeof release.tagName !== "string" || typeof release.isPrerelease !== "boolean" || typeof release.isDraft !== "boolean") {
+        throw new Error(`${label}[${index}] needs tagName, isPrerelease and isDraft`);
+      }
+      return Object.freeze({ tagName: release.tagName, isPrerelease: release.isPrerelease, isDraft: release.isDraft });
+    }),
+  );
+}
+
+export function readPublishedLive(livePath) {
+  const resolved = resolve(livePath);
+  const info = lstatIfExists(resolved);
+  if (!info || info.isSymbolicLink() || !info.isFile()) throw new Error(`the live release list must be a regular file: ${resolved}`);
+  if (info.size === 0 || info.size > PUBLISHED_LIVE_MAX_BYTES) throw new Error(`the live release list must be 1..${PUBLISHED_LIVE_MAX_BYTES} bytes`);
+  return parsePublishedLive(readFileSync(resolved, "utf8"), basename(resolved));
+}
+
+/**
+ * Refuses a ledger that differs from the releases published on GitHub: every published (non-draft) release must be in the ledger with
+ * its channel, and every ledger entry must be published. A missed append, or a release cut from a commit whose ledger lacks an earlier
+ * one, then stops the build instead of reusing a published bundle version.
+ */
+export function assertLedgerMatchesPublished(ledgerReleases, liveReleases) {
+  const published = liveReleases.filter((release) => !release.isDraft);
+  const ledger = new Map(ledgerReleases.map((release) => [release.release_tag, release]));
+  for (const release of published) {
+    const entry = ledger.get(release.tagName);
+    if (!entry) {
+      throw new Error(`release ${release.tagName} is published but not in the ledger (config/published-releases.json): append it before the next release, or delete the stray release if the ledger cannot hold its tag`);
+    }
+    const channel = release.isPrerelease ? "preview" : "stable";
+    if (entry.channel !== channel) throw new Error(`release ${release.tagName} is published as a ${channel} release, but the ledger says ${entry.channel}`);
+  }
+  const live = new Set(published.map((release) => release.tagName));
+  for (const entry of ledgerReleases) {
+    if (!live.has(entry.release_tag)) throw new Error(`the ledger lists ${entry.release_tag}, which is not a published release`);
+  }
+  return true;
+}
+
+// The Windows Installer's ProductVersion ceiling (major.minor.build: 255.255.65535); a bundle version above it cannot build an MSI.
+const MSI_VERSION_CEILING = Object.freeze([255, 255, 65535]);
+
+/**
+ * Refuses a release whose tag is already published or whose bundle version is not above every published bundle version.
+ */
+export function assertNextBundleVersion(displayVersion, releases) {
+  const version = String(displayVersion ?? "").trim();
+  if (!isValidSemver(version)) throw new Error(`invalid release version ${JSON.stringify(displayVersion)}`);
+  const tag = `v${version}`;
+  if (releases.some((release) => release.release_tag === tag)) {
+    throw new Error(`release ${tag} is already published (config/published-releases.json); take the next version`);
+  }
+  const bundle = extractBundleVersion(version);
+  // The MSI's ProductVersion ceiling.
+  if (bundle.split(".").map(Number).some((part, index) => part > MSI_VERSION_CEILING[index])) {
+    throw new Error(`bundle version ${bundle} is above the Windows Installer ceiling ${MSI_VERSION_CEILING.join(".")} (major.minor.build)`);
+  }
+  const max = releases.reduce((acc, release) => (acc === null || compareBundleVersions(release.bundle_version, acc) > 0 ? release.bundle_version : acc), null);
+  if (max !== null && compareBundleVersions(bundle, max) <= 0) {
+    throw new Error(
+      `bundle version ${bundle} of ${version} must be above every published bundle version (${max}): an installed client offers an ` +
+        "update only for a higher version, and the prerelease suffix is not part of the bundle version; take the next X.Y.Z",
+    );
+  }
+  return bundle;
 }
 
 /**
@@ -621,6 +909,10 @@ export function buildReleaseManifests({
   pubDate = null,
   notes = null,
   requiredPlatforms = REQUIRED_PLATFORMS,
+  sourceSha = null,
+  publishedReleasesPath = null,
+  publishedLivePath = null,
+  osSignatureReceiptsDir = null,
 } = {}) {
   if (!artifactsDir) {
     throw new Error("--artifacts-dir is required");
@@ -639,6 +931,24 @@ export function buildReleaseManifests({
     throw new Error(`--tag (${cleanTag}) must match --version (${displayVersion})`);
   }
 
+  // DR-579: the version policy comes before every other release check, for every release, previews too (D-V1): against the ledger,
+  // and the ledger against GitHub's live list.
+  if (!publishedReleasesPath) {
+    throw new Error(
+      `release ${cleanTag} needs --published-releases <ledger> (config/published-releases.json): its bundle version must be above every ` +
+        "published one",
+    );
+  }
+  if (!publishedLivePath) {
+    throw new Error(
+      `release ${cleanTag} needs --published-live <file>: the JSON of \`gh release list -R <repo> --json ` +
+        "tagName,isPrerelease,isDraft,publishedAt --limit 1000\`, captured right before publishing, which the ledger must match",
+    );
+  }
+  const publishedReleases = readPublishedReleases(publishedReleasesPath);
+  assertLedgerMatchesPublished(publishedReleases, readPublishedLive(publishedLivePath));
+  assertNextBundleVersion(displayVersion, publishedReleases);
+
   const cleanRepo = String(repo ?? DEFAULT_PUBLIC_REPO).trim();
   if (!REPO_SLUG_PATTERN.test(cleanRepo)) {
     throw new Error(`--repo must be '<owner>/<repo>', got ${JSON.stringify(repo)}`);
@@ -654,6 +964,14 @@ export function buildReleaseManifests({
   }
 
   const prerelease = isPrereleaseVersion(displayVersion);
+  // DR-581 (spike C7): the public export commit every platform was built from, recorded in release-assets.json; a stable release needs it.
+  const resolvedSourceSha = sourceSha === null || sourceSha === undefined ? null : String(sourceSha).trim();
+  if (resolvedSourceSha !== null && !SOURCE_SHA_PATTERN.test(resolvedSourceSha)) {
+    throw new Error(`--source-sha must be the full 40-character lowercase commit SHA of the public export, got ${JSON.stringify(sourceSha)}`);
+  }
+  if (resolvedSourceSha === null && !prerelease) {
+    throw new Error("a stable release needs --source-sha: the public export commit the platform builds were made from");
+  }
   const resolvedNotes = notes !== null && notes !== undefined && String(notes).trim()
     ? String(notes).trim()
     : prerelease
@@ -760,6 +1078,41 @@ export function buildReleaseManifests({
     };
   }
 
+  // DR-576: the OS signing gate, before anything is written.
+  const osSignedRequired = requiredList.filter((platform) => OS_SIGNED_PLATFORMS.includes(platform)).sort(asciiCompare);
+  let osSigning;
+  if (osSignatureReceiptsDir) {
+    const receipts = readOsSignatureReceipts(osSignatureReceiptsDir);
+    const verifiedPlatforms = {};
+    for (const platform of osSignedRequired) {
+      const found = receipts.get(platform);
+      if (!found) {
+        throw new Error(
+          `missing OS signature receipt for platform '${platform}' (${osSignatureReceiptFileName(platform)}): verify its signed ` +
+            "artifacts on its own host with tools/desktop/verify-os-signatures.mjs",
+        );
+      }
+      const items = artifacts.filter((item) => item.platform === platform && !item.isSignature);
+      const verdict = assertOsSignatureReceipt(found.receipt, { platform, bundleVersion, items });
+      verifiedPlatforms[platform] = { ...verdict, receipt_sha256: found.sha256 };
+    }
+    for (const platform of receipts.keys()) {
+      if (!osSignedRequired.includes(platform)) {
+        throw new Error(`OS signature receipt for '${platform}', which this release does not publish`);
+      }
+    }
+    osSigning = { status: osSignedRequired.length > 0 ? "verified" : "not_applicable", platforms: verifiedPlatforms };
+  } else if (osSignedRequired.length === 0) {
+    osSigning = { status: "not_applicable", platforms: {} };
+  } else if (prerelease) {
+    osSigning = { status: "omitted_preview", platforms: {} };
+  } else {
+    throw new Error(
+      `stable release ${cleanTag} requires OS signature receipts for ${osSignedRequired.join(", ")}: verify each platform's signed ` +
+        "artifacts on its own host with tools/desktop/verify-os-signatures.mjs and pass --os-signature-receipts <dir>",
+    );
+  }
+
   const sha256sums = `${artifacts.map((item) => `${item.sha256}  ${item.filename}`).join("\n")}\n`;
 
   const latest = {
@@ -778,8 +1131,10 @@ export function buildReleaseManifests({
     bundle_version: bundleVersion,
     prerelease,
     pub_date: resolvedPubDate,
+    source_sha: resolvedSourceSha,
     checksums_url: buildAssetUrl(resolvedBaseUrl, "SHA256SUMS.txt"),
     updater_manifest_url: buildAssetUrl(resolvedBaseUrl, "latest.json"),
+    os_signing: osSigning,
     platforms: catalogPlatforms,
     assets: artifacts.map((item) => ({
       filename: item.filename,
@@ -856,8 +1211,12 @@ export function parseCliArgs(argv) {
     outDir: null,
     stageDir: null,
     pubDate: null,
+    publishedReleasesPath: null,
+    publishedLivePath: null,
     notes: null,
     requiredPlatforms: REQUIRED_PLATFORMS,
+    sourceSha: null,
+    osSignatureReceiptsDir: null,
     json: false,
     help: false,
   };
@@ -888,12 +1247,24 @@ export function parseCliArgs(argv) {
     } else if (arg === "--pub-date") {
       opts.pubDate = requireFlagValue(argv, i, "--pub-date");
       i += 1;
+    } else if (arg === "--published-releases") {
+      opts.publishedReleasesPath = requireFlagValue(argv, i, "--published-releases");
+      i += 1;
+    } else if (arg === "--published-live") {
+      opts.publishedLivePath = requireFlagValue(argv, i, "--published-live");
+      i += 1;
     } else if (arg === "--notes") {
       opts.notes = requireFlagValue(argv, i, "--notes");
       i += 1;
     } else if (arg === "--required-platforms") {
       const raw = requireFlagValue(argv, i, "--required-platforms");
       opts.requiredPlatforms = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      i += 1;
+    } else if (arg === "--source-sha") {
+      opts.sourceSha = requireFlagValue(argv, i, "--source-sha");
+      i += 1;
+    } else if (arg === "--os-signature-receipts") {
+      opts.osSignatureReceiptsDir = requireFlagValue(argv, i, "--os-signature-receipts");
       i += 1;
     } else if (arg === "--json") {
       opts.json = true;
@@ -906,7 +1277,8 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// DR-580 r5: real paths on both sides, so a start through a symlink or a junction runs the command line instead of exiting 0 unseen.
+if (process.argv[1] && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
@@ -923,8 +1295,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           "  --out-dir <dir>               Output directory for SHA256SUMS.txt, latest.json, release-assets.json",
           "  --stage-dir <dir>             Optional flat publish directory receiving verified asset copies",
           "  --pub-date <ISO8601Z>         UTC timestamp for latest.json pub_date",
+          "  --published-releases <file>   The published-releases ledger: the bundle version must be above every",
+          "                                published one (required)",
+          "  --published-live <file>       gh release list -R <repo> --json tagName,isPrerelease,isDraft,publishedAt",
+          "                                --limit 1000, captured right before publishing; the ledger must match it (required)",
           "  --notes <text>                Release notes string for latest.json",
           "  --required-platforms <csv>    Required updater platforms (default: all 4 targets)",
+          "  --source-sha <40 hex>         Public export commit the builds were made from (required for a stable release)",
+          "  --os-signature-receipts <dir> <platform>.os-signature-receipt.json files from verify-os-signatures.mjs",
+          "                                (required for a stable release with Windows or macOS targets)",
           "  --json                        Emit JSON summary",
         ].join("\n"),
       );

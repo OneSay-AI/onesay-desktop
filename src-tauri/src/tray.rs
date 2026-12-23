@@ -172,6 +172,15 @@ impl TrayRuntimeState {
             .swap(revealed, Ordering::SeqCst)
     }
 
+    /// Serializes every close-prompt transition: begin, ack and reveal, cancel, dismiss, finish
+    /// and the timeout fallback, each of which decides and acts under one hold.
+    ///
+    /// Lock order (DR-340): `close_prompt_lock` never nests with another OneSay lock. It is
+    /// released before `DesktopStateHandle.inner` is read and before the tray menu is rebuilt
+    /// (both after the hide). While a background thread (the ack-timeout fallback) holds it, only
+    /// atomic state calls, `get_webview_window` and non-blocking window setters (`hide`, `show`,
+    /// `set_*`, `center`) run: a window getter such as `is_visible` or a menu build waits for the
+    /// main thread, which may itself be waiting for this lock.
     #[cfg(feature = "tauri-shell")]
     pub(crate) fn lock_close_prompt(&self) -> std::sync::MutexGuard<'_, ()> {
         self.close_prompt_lock
@@ -804,17 +813,12 @@ pub(crate) fn exit_app<R: tauri::Runtime>(app: &tauri::AppHandle<R>, code: i32) 
     app.exit(code);
 }
 
-/// Hides the Agent Workspace window to the system tray and updates the tray menu to "Show Workspace".
-/// When `hide_settings_if_prompt_only` is `true`, also hides the local `"main"` settings window if
-/// it was opened solely for the close confirmation prompt (or when no workspace window exists).
+/// Hides the `"workspace"` window (when one exists) and records whether it now lives in the tray.
+/// Only `get_webview_window`, a non-blocking `hide` and an atomic store: safe while
+/// `close_prompt_lock` is held, also from the ack-timeout fallback thread.
 #[cfg(feature = "tauri-shell")]
-pub(crate) fn hide_workspace_to_tray_for_runtime<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    hide_settings_if_prompt_only: bool,
-) {
-    use crate::commands::DesktopStateHandle;
+fn hide_workspace_window_to_tray<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     use tauri::Manager;
-
     let workspace_exists =
         if let Some(workspace_win) = app.get_webview_window(crate::WORKSPACE_WINDOW_LABEL) {
             let _ = workspace_win.hide();
@@ -822,45 +826,79 @@ pub(crate) fn hide_workspace_to_tray_for_runtime<R: tauri::Runtime>(
         } else {
             false
         };
-
     if let Some(state) = app.try_state::<TrayRuntimeState>() {
         state.set_workspace_hidden_to_tray(workspace_exists);
     }
+    workspace_exists
+}
 
-    if hide_settings_if_prompt_only {
-        let should_notify = {
-            let tray_state = app.try_state::<TrayRuntimeState>();
-            let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
-            let prompt_settings_was_visible = tray_state
-                .as_ref()
-                .and_then(|state| state.finish_close_prompt());
-            let should_hide_settings =
-                matches!(prompt_settings_was_visible, Some(false)) || !workspace_exists;
-            let mut was_compact = false;
-            if should_hide_settings {
-                if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
-                    let _ = settings_win.hide();
-                    was_compact =
-                        restore_settings_window_chrome_if_compact(app, Some(&settings_win));
-                } else {
-                    was_compact = restore_settings_window_chrome_if_compact(app, None);
-                }
-            }
-            prompt_settings_was_visible.is_some() || was_compact
-        };
-        if should_notify {
-            emit_close_dismissed_to_main(app);
+/// Finishes the active close prompt once the workspace went to the tray, and hides `"main"` when
+/// it was opened only for the prompt (or no workspace exists), restoring Settings chrome. The
+/// caller holds `close_prompt_lock` (taken from `tray_state`). Returns whether `"main"` must be
+/// told through [`TRAY_EVENT_CLOSE_DISMISSED`], which the caller emits after releasing the lock.
+#[cfg(feature = "tauri-shell")]
+fn finish_close_prompt_after_hide_locked<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    tray_state: Option<&TrayRuntimeState>,
+    workspace_exists: bool,
+) -> bool {
+    use tauri::Manager;
+    let prompt_settings_was_visible = tray_state.and_then(|state| state.finish_close_prompt());
+    let should_hide_settings =
+        matches!(prompt_settings_was_visible, Some(false)) || !workspace_exists;
+    let mut was_compact = false;
+    if should_hide_settings {
+        if let Some(settings_win) = app.get_webview_window(crate::SETTINGS_WINDOW_LABEL) {
+            let _ = settings_win.hide();
+            was_compact = restore_settings_window_chrome_if_compact(app, Some(&settings_win));
+        } else {
+            was_compact = restore_settings_window_chrome_if_compact(app, None);
         }
-    } else {
-        // Never leave a standalone compact close dialog floating after workspace is hidden to tray.
-        let _ = dismiss_compact_close_prompt_if_active_for_runtime(app);
     }
+    prompt_settings_was_visible.is_some() || was_compact
+}
 
+/// Rebuilds the tray menu ("Show Workspace") after a hide to the tray. Never called while
+/// `close_prompt_lock` is held: it reads `DesktopStateHandle.inner` and builds menus.
+#[cfg(feature = "tauri-shell")]
+fn refresh_tray_menu_after_hide<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use crate::commands::DesktopStateHandle;
+    use tauri::Manager;
     let locale = app
         .try_state::<DesktopStateHandle>()
         .and_then(|state| state.inner.lock().ok().map(|guard| guard.locale))
         .unwrap_or_default();
     let _ = refresh_system_tray_menu(app, locale, false);
+}
+
+/// Hides the Agent Workspace window to the system tray and updates the tray menu to "Show Workspace".
+/// When `hide_settings_if_prompt_only` is `true`, also hides the local `"main"` settings window if
+/// it was opened solely for the close confirmation prompt (or when no workspace window exists);
+/// the workspace hide and the prompt finish then happen under one `close_prompt_lock` hold.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn hide_workspace_to_tray_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    hide_settings_if_prompt_only: bool,
+) {
+    use tauri::Manager;
+
+    if hide_settings_if_prompt_only {
+        let should_notify = {
+            let tray_state = app.try_state::<TrayRuntimeState>();
+            let _lock = tray_state.as_ref().map(|s| s.lock_close_prompt());
+            let workspace_exists = hide_workspace_window_to_tray(app);
+            finish_close_prompt_after_hide_locked(app, tray_state.as_deref(), workspace_exists)
+        };
+        if should_notify {
+            emit_close_dismissed_to_main(app);
+        }
+    } else {
+        let _ = hide_workspace_window_to_tray(app);
+        // Never leave a standalone compact close dialog floating after workspace is hidden to tray.
+        let _ = dismiss_compact_close_prompt_if_active_for_runtime(app);
+    }
+
+    refresh_tray_menu_after_hide(app);
 }
 
 /// Cancels an active close confirmation prompt, hiding `"main"` again (and restoring standard
@@ -996,16 +1034,63 @@ pub(crate) fn request_close_confirmation_with_visibility_for_runtime<R: tauri::R
     let app_handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(ack_timeout);
-        let should_fallback = app_handle
-            .try_state::<TrayRuntimeState>()
-            .map(|state| state.should_fallback_minimize(seq))
-            .unwrap_or(false);
-        if should_fallback {
-            hide_workspace_to_tray_for_runtime(&app_handle, true);
-        }
+        let _ = fallback_minimize_unacknowledged_close_prompt_for_runtime(&app_handle, seq);
     });
 
     seq
+}
+
+/// The ack-timeout fallback of close prompt `seq`: minimizes the workspace to the tray only while
+/// that prompt is still active, unsuperseded and unacknowledged. Returns `true` when it acted (finished the prompt and hid what was open; with no `"workspace"` window it only hides `"main"`).
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn fallback_minimize_unacknowledged_close_prompt_for_runtime<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    seq: u64,
+) -> bool {
+    fallback_minimize_unacknowledged_close_prompt_with_hook(app, seq, || {})
+}
+
+/// [`fallback_minimize_unacknowledged_close_prompt_for_runtime`] with a seam: `before_lock` runs
+/// after the unlocked read and before `close_prompt_lock` is taken (production passes a no-op;
+/// the MockRuntime shell test injects an ack, a cancel or a newer request there).
+///
+/// DR-340: the decision and the hide happen under one `close_prompt_lock` hold. The unlocked
+/// `should_fallback_minimize(seq)` read only stands down early, because `false` stays `false` for
+/// a `seq` (`close_seq` and `close_ack` only grow, `quitting` only turns on, and a finished prompt
+/// restarts only under a newer `seq`); `true` can turn `false` at any moment, so it is read again
+/// under the lock. An ack that reveals the compact dialog, a cancel, an OS close of Settings or a
+/// newer close request landing after the first read therefore wins: the dialog is never revealed
+/// and then hidden again, and a workspace the user kept never goes to the tray.
+#[cfg(feature = "tauri-shell")]
+pub(crate) fn fallback_minimize_unacknowledged_close_prompt_with_hook<R: tauri::Runtime, F>(
+    app: &tauri::AppHandle<R>,
+    seq: u64,
+    before_lock: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    use tauri::Manager;
+    let Some(tray_state) = app.try_state::<TrayRuntimeState>() else {
+        return false;
+    };
+    if !tray_state.should_fallback_minimize(seq) {
+        return false;
+    }
+    before_lock();
+    let should_notify = {
+        let _lock = tray_state.lock_close_prompt();
+        if !tray_state.should_fallback_minimize(seq) {
+            return false;
+        }
+        let workspace_exists = hide_workspace_window_to_tray(app);
+        finish_close_prompt_after_hide_locked(app, Some(&*tray_state), workspace_exists)
+    };
+    if should_notify {
+        emit_close_dismissed_to_main(app);
+    }
+    refresh_tray_menu_after_hide(app);
+    true
 }
 
 #[cfg(feature = "tauri-shell")]

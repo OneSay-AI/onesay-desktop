@@ -3286,6 +3286,150 @@ mod shell_tests {
         );
     }
 
+    /// DR-340 (audit h126 web-ui P3): the ack-timeout fallback decides and hides under one
+    /// `close_prompt_lock` hold. The hook runs where the old fallback had its window: after the
+    /// unlocked `should_fallback_minimize(seq)` read and before the hide. An ack (which reveals
+    /// the compact dialog), a cancel or a newer close request injected there must win.
+    #[test]
+    fn close_prompt_fallback_rechecks_under_the_lock_so_an_ack_between_check_and_hide_wins() {
+        use std::sync::{Arc, Mutex};
+        use tauri::Listener;
+
+        let app = mock_app_with_state();
+        let settings = build_mock_settings_window(&app, false);
+        let url = Url::parse("https://agent.primary.example.invalid/").unwrap();
+        let _workspace =
+            build_guarded_workspace_window(app.handle(), WORKSPACE_WINDOW_LABEL, PRODUCT_NAME, url)
+                .expect("guarded workspace window builds");
+        let dismissed_events = Arc::new(Mutex::new(0usize));
+        let dismissed_events_clone = dismissed_events.clone();
+        settings.listen(crate::tray::TRAY_EVENT_CLOSE_DISMISSED, move |_event| {
+            *dismissed_events_clone.lock().unwrap() += 1;
+        });
+        let dismissed = || *dismissed_events.lock().unwrap();
+        let tray_state = app.state::<crate::tray::TrayRuntimeState>();
+        // Each prompt's own timer is parked past the test; the test drives the fallback itself.
+        let parked = std::time::Duration::from_secs(600);
+
+        // 1. The ack lands between the fallback's check and its hide: the compact dialog it just
+        //    revealed stays shown, the workspace stays out of the tray, nothing is dismissed.
+        let seq1 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+            app.handle(),
+            false,
+            parked,
+        );
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        let mut ack_injected = false;
+        let hid = crate::tray::fallback_minimize_unacknowledged_close_prompt_with_hook(
+            app.handle(),
+            seq1,
+            || {
+                ack_injected = true;
+                assert_eq!(
+                    crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(seq1)),
+                    seq1
+                );
+            },
+        );
+        assert!(
+            ack_injected,
+            "the unacknowledged prompt passed the unlocked check"
+        );
+        assert!(!hid, "the fallback stands down after the injected ack");
+        assert!(!tray_state.is_workspace_hidden_to_tray());
+        assert!(tray_state.is_prompt_active());
+        assert!(tray_state.is_compact_close_prompt_active());
+        assert!(
+            tray_state.is_compact_close_prompt_revealed(),
+            "the revealed compact dialog is never hidden again by a stale fallback"
+        );
+        assert_eq!(dismissed(), 0);
+        crate::tray::cancel_close_prompt_for_runtime(app.handle());
+        assert!(!tray_state.is_prompt_active());
+        assert_eq!(dismissed(), 1);
+
+        // 2. A cancel lands between check and hide: the workspace the user kept stays open.
+        let seq2 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+            app.handle(),
+            false,
+            parked,
+        );
+        let hid = crate::tray::fallback_minimize_unacknowledged_close_prompt_with_hook(
+            app.handle(),
+            seq2,
+            || crate::tray::cancel_close_prompt_for_runtime(app.handle()),
+        );
+        assert!(!hid);
+        assert!(!tray_state.is_workspace_hidden_to_tray());
+        assert!(!tray_state.is_prompt_active());
+        assert_eq!(dismissed(), 2, "only the cancel's own close-dismissed");
+
+        // 3. A newer close request lands between check and hide: the older timer stands down and
+        //    the newer prompt stays; the newer one, still unacknowledged, then does fall back.
+        let seq3 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+            app.handle(),
+            false,
+            parked,
+        );
+        let mut seq4 = 0;
+        let hid = crate::tray::fallback_minimize_unacknowledged_close_prompt_with_hook(
+            app.handle(),
+            seq3,
+            || {
+                seq4 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+                    app.handle(),
+                    false,
+                    parked,
+                );
+            },
+        );
+        assert!(!hid);
+        assert_eq!(seq4, seq3 + 1);
+        assert!(tray_state.is_prompt_active());
+        assert!(!tray_state.is_workspace_hidden_to_tray());
+        assert_eq!(dismissed(), 2);
+        let hid = crate::tray::fallback_minimize_unacknowledged_close_prompt_with_hook(
+            app.handle(),
+            seq4,
+            || {},
+        );
+        assert!(hid, "an unacknowledged prompt still falls back to the tray");
+        assert!(tray_state.is_workspace_hidden_to_tray());
+        assert!(!tray_state.is_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_active());
+        assert!(!tray_state.is_compact_close_prompt_revealed());
+        assert_eq!(dismissed(), 3);
+
+        // 4. A prompt acknowledged before its timer stands down at the unlocked read: the hook
+        //    never runs and nothing moves.
+        assert_eq!(
+            handle_second_instance_launch(app.handle()),
+            SingleInstanceFocusAction::FocusWorkspaceWindow
+        );
+        let seq5 = crate::tray::request_close_confirmation_with_visibility_for_runtime(
+            app.handle(),
+            false,
+            parked,
+        );
+        assert_eq!(
+            crate::tray::ack_close_prompt_for_runtime(app.handle(), Some(seq5)),
+            seq5
+        );
+        let mut hook_ran = false;
+        let hid = crate::tray::fallback_minimize_unacknowledged_close_prompt_with_hook(
+            app.handle(),
+            seq5,
+            || hook_ran = true,
+        );
+        assert!(!hid);
+        assert!(!hook_ran);
+        assert!(tray_state.is_compact_close_prompt_revealed());
+        assert!(!tray_state.is_workspace_hidden_to_tray());
+        crate::tray::cancel_close_prompt_for_runtime(app.handle());
+        assert!(!tray_state.is_prompt_active());
+    }
+
     #[test]
     fn close_policy_minimize_to_tray_restores_same_workspace_on_deep_link_callback() {
         let app = mock_app_with_state();
